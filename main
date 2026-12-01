@@ -1,0 +1,2117 @@
+-- AUTO HUNT (gabungan HOUND + WARRIOR) - pilih lewat tombol CLASS di panel
+--   HOUND  : datangi mob satu per satu (patokan > depan > kanan > kiri > balik ke tengah),
+--            spam E + skill 2 (2 > tahan E > 1) tiap 45 dtk
+--   WARRIOR: langsung jalan ke TENGAH gerombolan (1 mob = berdiri dekat mob itu),
+--            spam E (+ klik kiri kalau WARRIOR.CLICK_ENABLED), tanpa skill 2
+-- Alur: cari hound terdekat > kunci (lock) hound itu > jalan ke sana (W, tanpa Shift)
+--       (mode 4 arah: dari hound patokan dicari 1 hound di depan/kanan/kiri/belakang dalam
+--        30 stud. Rute: patokan > depan > kanan > kiri > balik ke posisi awal patokan
+--        (tengah) > spam E sampai semua hilang. Belakang tidak didatangi: kita datang dari sana)
+--       > spam E (dengan jeda) > selesai kalau hound yang di-lock hilang/mati
+--       > kalau ada drop RustyGear / ScrapMetal / Book di dekat: JALAN ke drop & AMBIL > ulang
+-- Drop RustyGear (cyan), ScrapMetal (putih), Book (kuning) diberi tanda highlight + nama.
+-- Kamera hanya diarahkan saat perlu belok (tiap waypoint path), tidak diputar tiap frame.
+-- Tombol START/STOP atau 0 = start/stop | End atau X = matikan script
+
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+-- ==========================================================
+-- PENGATURAN
+-- ==========================================================
+-- Mob yang diincar / dihindari diatur di window MOB LIST (tombol M atau tombol di panel).
+-- Mode awal per jenis mob (yang tidak ada di sini = Nonaktif):
+-- "target" = Incar, "avoid" = Hindari. Pilihan di window juga disimpan ke file
+-- (auto_hunt_mobs.json) dan dipakai lagi saat script dijalankan ulang.
+local DEFAULT_MOB_MODES = {
+    PatchHound = "target",
+    BucketheadGoblin = "avoid",
+    CritterGoblin = "avoid",
+    KettleBeetle = "avoid",
+}
+local MOB_MODES_FILE = "auto_hunt_mobs.json"
+local ATTACK_KEY = Enum.KeyCode.E
+-- Klik kiri (serangan dasar warrior) saat menyerang
+-- (pengaturan warrior disimpan dalam 1 tabel supaya jumlah variabel local tidak lewat batas)
+local WARRIOR = {
+    CLICK_ENABLED = false,      -- klik kiri dimatikan (cukup spam E)
+    CLICK_GAP = 0.25,           -- jeda antar klik kiri (detik)
+-- Posisi di TENGAH gerombolan: kalau mob grup yang hidup >= 2, karakter berdiri di titik
+-- tengah semua mob itu (bukan di mob terdekat), supaya E + klik kena banyak mob.
+    CENTER_ENABLED = true,
+    CENTER_ARRIVE = 3,          -- sampai di titik tengah kalau sedekat ini (stud)
+    CENTER_STAY = 8,            -- sudah berdiri: diam selama titik tengah masih sedekat ini
+    -- Target tinggal 1: berdiri dekat mob itu
+    SINGLE_ARRIVE = 5,          -- berhenti jalan kalau sudah sedekat ini (stud, datar)
+    SINGLE_STAY = 8,            -- diam & serang selama mob masih sedekat ini; lebih jauh = dekati lagi
+}
+-- Buff: tiap BUFF_INTERVAL detik saat menyerang -> 2 (pilih skill shield/buff)
+--       > TAHAN E selama BUFF_HOLD_TIME detik > 1 (pilih skill damage lagi) > lanjut spam E
+local BUFF_ENABLED = true -- skill 2 (hanya dipakai di CLASS: HOUND)
+local BUFF_INTERVAL = 45
+local BUFF_KEY = Enum.KeyCode.Two
+local DAMAGE_KEY = Enum.KeyCode.One
+local BUFF_HOLD_TIME = 4         -- lama E ditahan saat pakai skill 2 (detik)
+local SWITCH_GAP = 0.25         -- jeda antar tombol saat ganti skill
+local ATTACK_RANGE = 4          -- di bawah jarak ini berhenti jalan & spam E (stud)
+local CHASE_RANGE = 15          -- sudah berhenti menyerang: DIAM selama hound terdekat masih dalam jarak ini (stud), baru kejar kalau lebih jauh
+local WAYPOINT_REACHED = 3      -- waypoint dianggap tercapai (stud)
+local TURN_ANGLE = 40           -- kamera diarahkan ulang kalau arah meleset lebih dari ini (derajat)
+local CHECK_GAP = 0.3           -- cek arah / jarak setiap sekian detik (bukan tiap frame)
+local REPATH_DISTANCE = 15      -- hound pindah sejauh ini dari ujung path = hitung path baru
+local EMPTY_WAIT = 2            -- jeda cari ulang kalau tidak ada hound
+local GROUP_RADIUS = 30         -- hound lain sedekat ini dari hound pertama ikut dicatat (stud)
+local GROUP_EXTRA = 3           -- maksimal hound tambahan (jadi total maks 4)
+-- Pilih gerombolan "terdekat + terbanyak": hanya hound yang jaraknya paling jauh
+-- NEAR_SLACK stud lebih jauh dari hound terdekat yang dipertimbangkan, lalu dari situ
+-- dipilih yang tetangganya paling banyak (seri = yang lebih dekat).
+local NEAR_SLACK = 40
+
+-- Mob incar yang berada dalam AVOID_RADIUS dari mob "Hindari" tidak dipilih / tidak masuk grup
+local AVOID_RADIUS = 40
+-- Mob "Opsional": tidak dikejar, tapi kalau dalam OPTIONAL_RADIUS saat karakter sedang
+-- jalan, tekan E sambil terus jalan (lewat + hit). Jeda E sama dengan kolom "Jeda E".
+local OPTIONAL_RADIUS = 30
+
+-- PAUSE otomatis: kalau ada pemain lain dalam PAUSE_PLAYER_RADIUS stud, script berhenti
+-- sementara (lepas W, tidak menyerang), lalu lanjut sendiri saat pemain sudah menjauh.
+local PAUSE_ON_PLAYER = true
+local PAUSE_PLAYER_RADIUS = 200
+local FLEE_TIME = 15            -- ada pemain dekat: jalan menjauh dulu maksimal sekian detik, lalu diam
+local FLEE_DISTANCE = 40        -- arah menjauh: titik sejauh ini dari karakter, berlawanan dari pemain
+-- Mob yang dekat pemain lain (dalam radius ini) tidak dijadikan target,
+-- dan target yang tiba-tiba didekati pemain lain langsung ditinggal
+local MOB_NEAR_PLAYER_RADIUS = 200
+-- Pemain dalam PAUSE_PLAYER_RADIUS TIDAK langsung bikin pause. Script tetap jalan,
+-- kecuali pemain itu terus berada dekat kita selama APPROACH_TIME detik = PAUSE.
+local APPROACH_TIME = 20
+local SKIP_TIME = 60            -- hound yang kelamaan (misal nyangkut batu) dilewati selama ini (detik)
+local HOLD_TIME = 0.05
+
+-- Drop yang ditandai & ditunggu (cukup sebagian nama, tidak peduli huruf besar/kecil)
+local WATCH_DROPS = {
+    { keyword = "RustyGear",  color = Color3.fromRGB(0, 230, 255) },   -- biru cyan
+    { keyword = "ScrapMetal", color = Color3.fromRGB(255, 255, 255) }, -- putih
+    { keyword = "Book",       color = Color3.fromRGB(255, 220, 80) },  -- kuning (semua yang ada "book")
+    { keyword = "Stocking",   color = Color3.fromRGB(255, 70, 70) },   -- merah: Christmas Stocking
+}
+local DROP_MARK_RADIUS = 100    -- tandai drop sejauh ini dari karakter (stud)
+local DROP_WAIT_RADIUS = 30     -- setelah mob mati, ambil drop yang sedekat ini dari karakter (sekitar saja)
+-- Mode ambil drop (tombol di panel):
+--   "main" = hanya drop utama (RustyGear / ScrapMetal / Book)
+--   "all"  = semua drop di sekitar
+local collectMode = "main"
+local PICKUP_DISTANCE = 5       -- jalan sampai sedekat ini dengan drop, lalu ambil (stud)
+local PICKUP_RETRY = 1          -- jeda kirim ulang permintaan ambil (sama seperti miner)
+local PICKUP_MAX_TRY = 5        -- maksimal kirim permintaan ambil per drop
+local MAX_DROP_MARKS = 10       -- batas jumlah tanda sekaligus (terdekat)
+local DROP_TEXT_SIZE = 20
+
+-- Matikan versi lama kalau dijalankan ulang
+if _G.StopAutoHuntWarrior then
+    pcall(_G.StopAutoHuntWarrior) -- versi warrior lama jangan jalan bareng
+end
+if _G.StopAutoHuntLite then
+    _G.StopAutoHuntLite()
+end
+if _G.StopAutoHunt then
+    pcall(_G.StopAutoHunt) -- jangan jalan bareng versi lengkap
+end
+
+local isActive = false
+local isAlive = true
+local connections = {}
+local kills = 0
+local nextBuff = 0 -- 0 = buff langsung dipakai di serangan pertama
+local attackGap, huntTimeout, dropWaitMax = 1, 10, 10
+
+-- ==========================================================
+-- UI
+-- ==========================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoHuntLiteUI"
+gui.ResetOnSpawn = false
+gui.Parent = CoreGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 200, 0, 498)
+frame.Position = UDim2.new(0, 250, 0, 100)
+frame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", frame)
+
+local function createLabel(yPos, height, text, bold)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0, 160, 0, height)
+    label.Position = UDim2.new(0, 20, 0, yPos)
+    label.BackgroundTransparency = 1
+    label.TextColor3 = bold and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(190, 190, 190)
+    label.Font = bold and Enum.Font.SourceSansBold or Enum.Font.SourceSans
+    label.TextSize = bold and 14 or 13
+    label.TextWrapped = true
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Text = text
+    label.Parent = frame
+    return label
+end
+
+-- Baris [label][kotak isi]
+local function createField(yPos, labelText, defaultText)
+    local label = createLabel(yPos + 3, 20, labelText, false)
+    label.Size = UDim2.new(0, 100, 0, 20)
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(0, 56, 0, 26)
+    box.Position = UDim2.new(0, 124, 0, yPos)
+    box.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    box.BorderSizePixel = 0
+    box.Text = defaultText
+    box.ClearTextOnFocus = false
+    box.TextColor3 = Color3.fromRGB(255, 255, 255)
+    box.Font = Enum.Font.SourceSans
+    box.TextSize = 14
+    box.Parent = frame
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+    return box
+end
+
+createLabel(8, 20, "AUTO HUNT", true)
+
+local exitButton = Instance.new("TextButton")
+exitButton.Size = UDim2.new(0, 20, 0, 20)
+exitButton.Position = UDim2.new(1, -25, 0, 8)
+exitButton.BackgroundColor3 = Color3.fromRGB(150, 40, 40)
+exitButton.BorderSizePixel = 0
+exitButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+exitButton.Font = Enum.Font.SourceSansBold
+exitButton.TextSize = 12
+exitButton.Text = "X"
+exitButton.Parent = frame
+Instance.new("UICorner", exitButton).CornerRadius = UDim.new(0, 4)
+
+local inputGap = createField(36, "Jeda E (dtk)", "1")
+local inputTimeout = createField(68, "Batas per hound (dtk)", "10")
+local inputDropWait = createField(100, "Batas ambil drop (dtk)", "10")
+local inputGroupRadius = createField(132, "Radius gather (stud)", tostring(GROUP_RADIUS))
+
+local toggleButton = Instance.new("TextButton")
+toggleButton.Size = UDim2.new(0, 160, 0, 30)
+toggleButton.Position = UDim2.new(0, 20, 0, 168)
+toggleButton.BackgroundColor3 = Color3.fromRGB(20, 120, 60)
+toggleButton.BorderSizePixel = 0
+toggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleButton.Font = Enum.Font.SourceSansBold
+toggleButton.TextSize = 14
+toggleButton.Text = "START"
+toggleButton.Parent = frame
+Instance.new("UICorner", toggleButton).CornerRadius = UDim.new(0, 6)
+
+local mobListButton = Instance.new("TextButton")
+mobListButton.Size = UDim2.new(0, 160, 0, 26)
+mobListButton.Position = UDim2.new(0, 20, 0, 204)
+mobListButton.BackgroundColor3 = Color3.fromRGB(60, 60, 90)
+mobListButton.BorderSizePixel = 0
+mobListButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+mobListButton.Font = Enum.Font.SourceSansBold
+mobListButton.TextSize = 13
+mobListButton.Text = "MOB LIST (M)"
+mobListButton.Parent = frame
+Instance.new("UICorner", mobListButton).CornerRadius = UDim.new(0, 6)
+
+local collectButton = Instance.new("TextButton")
+collectButton.Size = UDim2.new(0, 160, 0, 26)
+collectButton.Position = UDim2.new(0, 20, 0, 238)
+collectButton.BorderSizePixel = 0
+collectButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+collectButton.Font = Enum.Font.SourceSansBold
+collectButton.TextSize = 13
+collectButton.Parent = frame
+Instance.new("UICorner", collectButton).CornerRadius = UDim.new(0, 6)
+
+local function refreshCollectButton()
+    if collectMode == "all" then
+        collectButton.Text = "COLLECT: SEMUA"
+        collectButton.BackgroundColor3 = Color3.fromRGB(40, 110, 150)
+    else
+        collectButton.Text = "COLLECT: UTAMA"
+        collectButton.BackgroundColor3 = Color3.fromRGB(90, 70, 30)
+    end
+end
+refreshCollectButton()
+
+local playerButton = Instance.new("TextButton")
+playerButton.Size = UDim2.new(0, 160, 0, 26)
+playerButton.Position = UDim2.new(0, 20, 0, 272)
+playerButton.BackgroundColor3 = Color3.fromRGB(60, 90, 60)
+playerButton.BorderSizePixel = 0
+playerButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+playerButton.Font = Enum.Font.SourceSansBold
+playerButton.TextSize = 13
+playerButton.Text = "PLAYER DETECTOR (P)"
+playerButton.Parent = frame
+Instance.new("UICorner", playerButton).CornerRadius = UDim.new(0, 6)
+
+local mobCountButton = Instance.new("TextButton")
+mobCountButton.Size = UDim2.new(0, 160, 0, 26)
+mobCountButton.Position = UDim2.new(0, 20, 0, 306)
+mobCountButton.BackgroundColor3 = Color3.fromRGB(90, 70, 120)
+mobCountButton.BorderSizePixel = 0
+mobCountButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+mobCountButton.Font = Enum.Font.SourceSansBold
+mobCountButton.TextSize = 13
+mobCountButton.Text = "MOB COUNT (K)"
+mobCountButton.Parent = frame
+Instance.new("UICorner", mobCountButton).CornerRadius = UDim.new(0, 6)
+
+-- Mode target: MULTI = gerombolan + rute 4 arah, SINGLE = kejar 1 mob terdekat saja
+local singleTarget = false
+do
+local modeButton = Instance.new("TextButton")
+modeButton.Size = UDim2.new(0, 160, 0, 26)
+modeButton.Position = UDim2.new(0, 20, 0, 340)
+modeButton.BorderSizePixel = 0
+modeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+modeButton.Font = Enum.Font.SourceSansBold
+modeButton.TextSize = 13
+modeButton.Parent = frame
+Instance.new("UICorner", modeButton).CornerRadius = UDim.new(0, 6)
+local function refreshModeButton()
+    modeButton.Text = singleTarget and "MODE: SINGLE TARGET" or "MODE: MULTI TARGET"
+    modeButton.BackgroundColor3 = singleTarget and Color3.fromRGB(150, 90, 30) or Color3.fromRGB(40, 90, 150)
+end
+refreshModeButton()
+modeButton.Activated:Connect(function()
+    singleTarget = not singleTarget
+    refreshModeButton()
+end)
+end
+
+-- Toggle: hindari mob yang dekat pemain lain (ON = mob dekat pemain tidak dijadikan
+-- target & target yang didekati pemain ditinggal; OFF = tetap diserang)
+local avoidPlayerMobs = true
+do
+local avoidPlayerButton = Instance.new("TextButton")
+avoidPlayerButton.Size = UDim2.new(0, 160, 0, 26)
+avoidPlayerButton.Position = UDim2.new(0, 20, 0, 374)
+avoidPlayerButton.BorderSizePixel = 0
+avoidPlayerButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+avoidPlayerButton.Font = Enum.Font.SourceSansBold
+avoidPlayerButton.TextSize = 12
+avoidPlayerButton.Parent = frame
+Instance.new("UICorner", avoidPlayerButton).CornerRadius = UDim.new(0, 6)
+local function refreshAvoidPlayerButton()
+    avoidPlayerButton.Text = "HINDARI MOB DEKAT PEMAIN: " .. (avoidPlayerMobs and "ON" or "OFF")
+    avoidPlayerButton.BackgroundColor3 = avoidPlayerMobs and Color3.fromRGB(30, 100, 50) or Color3.fromRGB(70, 70, 70)
+end
+refreshAvoidPlayerButton()
+avoidPlayerButton.Activated:Connect(function()
+    avoidPlayerMobs = not avoidPlayerMobs
+    refreshAvoidPlayerButton()
+end)
+end
+
+-- CLASS: HOUND (datangi satu per satu + skill 2) / WARRIOR (langsung ke tengah gerombolan)
+local warriorMode = false
+do
+local classButton = Instance.new("TextButton")
+classButton.Size = UDim2.new(0, 160, 0, 26)
+classButton.Position = UDim2.new(0, 20, 0, 408)
+classButton.BorderSizePixel = 0
+classButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+classButton.Font = Enum.Font.SourceSansBold
+classButton.TextSize = 13
+classButton.Parent = frame
+Instance.new("UICorner", classButton).CornerRadius = UDim.new(0, 6)
+local function refreshClassButton()
+    classButton.Text = warriorMode and "CLASS: WARRIOR" or "CLASS: HOUND"
+    classButton.BackgroundColor3 = warriorMode and Color3.fromRGB(150, 50, 50) or Color3.fromRGB(60, 110, 60)
+end
+refreshClassButton()
+classButton.Activated:Connect(function()
+    warriorMode = not warriorMode
+    refreshClassButton()
+end)
+end
+
+local statusLabel = createLabel(442, 48, "Siap | 0 = start/stop", false)
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+
+local function setStatus(text)
+    statusLabel.Text = text
+end
+
+-- Penanda hound yang di-lock
+local targetHighlight = Instance.new("Highlight")
+targetHighlight.FillColor = Color3.fromRGB(255, 70, 70)
+targetHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+targetHighlight.FillTransparency = 0.5
+targetHighlight.Enabled = false
+targetHighlight.Parent = gui
+
+local function markTarget(model)
+    targetHighlight.Adornee = model
+    targetHighlight.Enabled = model ~= nil
+end
+
+-- ==========================================================
+-- KARAKTER & INPUT
+-- ==========================================================
+local function getCharacter()
+    local character = player.Character
+    local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if rootPart and humanoid and humanoid.Health > 0 then
+        return character, rootPart, humanoid
+    end
+    return nil
+end
+
+local function waitFor(seconds)
+    local elapsed = 0
+    while elapsed < seconds do
+        if not isActive or not isAlive then
+            return false
+        end
+        elapsed += task.wait()
+    end
+    return isActive and isAlive
+end
+
+local function pressKey(keyCode)
+    VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+    task.wait(HOLD_TIME)
+    VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+end
+
+-- Klik kiri di tengah layar (serangan dasar)
+local function clickLeft()
+    -- Saat window di-minimize, ukuran layar bisa 0 dan event mouse bisa error.
+    -- Error itu dulu menghentikan seluruh langkah serang (makanya warrior macet saat
+    -- minimize). Sekarang klik dilewati diam-diam kalau tidak bisa; spam E tetap jalan.
+    local camera = workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize
+    if not viewport or viewport.X < 10 or viewport.Y < 10 then
+        return
+    end
+    local x, y = math.floor(viewport.X / 2), math.floor(viewport.Y / 2)
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+    end)
+    task.wait(HOLD_TIME)
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+end
+local nextClick = 0
+
+local wHeld = false
+local function holdW(down)
+    if down == wHeld then
+        return
+    end
+    wHeld = down
+    VirtualInputManager:SendKeyEvent(down, Enum.KeyCode.W, false, game)
+end
+
+-- ==========================================================
+-- KAMERA: diarahkan SEKALI saat perlu belok, lalu dibiarkan
+-- (kamera tetap kamera bawaan / Custom, tidak diambil alih tiap frame)
+-- ==========================================================
+local function flatDirection(fromPos, toPos)
+    local flat = (toPos - fromPos) * Vector3.new(1, 0, 1)
+    if flat.Magnitude < 0.5 then
+        return nil
+    end
+    return flat.Unit
+end
+
+-- Selisih sudut (derajat) antara arah kamera sekarang dan arah ke titik
+local function cameraAngleTo(rootPart, point)
+    local want = flatDirection(rootPart.Position, point)
+    local look = workspace.CurrentCamera.CFrame.LookVector * Vector3.new(1, 0, 1)
+    if not want or look.Magnitude < 0.01 then
+        return 0
+    end
+    return math.deg(math.acos(math.clamp(look.Unit:Dot(want), -1, 1)))
+end
+
+local function aimCamera(rootPart, point)
+    local want = flatDirection(rootPart.Position, point)
+    if not want then
+        return
+    end
+    local camera = workspace.CurrentCamera
+    -- Pertahankan jarak zoom yang sekarang
+    local distance = math.clamp((camera.CFrame.Position - camera.Focus.Position).Magnitude, 8, 30)
+    local focus = rootPart.Position + Vector3.new(0, 2, 0)
+    local eye = focus - want * distance + Vector3.new(0, distance * 0.35, 0)
+    camera.CFrame = CFrame.lookAt(eye, focus)
+end
+
+-- Arahkan kamera hanya kalau arahnya meleset cukup jauh (= saatnya belok)
+local function turnIfNeeded(rootPart, point)
+    if cameraAngleTo(rootPart, point) > TURN_ANGLE then
+        aimCamera(rootPart, point)
+    end
+end
+
+-- ==========================================================
+-- MENCARI HOUND
+-- ==========================================================
+local function getMobFolder()
+    local mobs = workspace:FindFirstChild("Mobs")
+    return mobs and mobs:FindFirstChild("Active")
+end
+
+-- Jenis mob dari nama "Monster_[jenis]_[id]"
+local function getMobType(container)
+    return container.Name:match("^Monster_(.+)_[^_]+$")
+end
+
+-- Mode tiap jenis mob: "off" (Nonaktif) / "target" (Incar) / "avoid" (Hindari)
+local mobModes = {}
+for name, mode in pairs(DEFAULT_MOB_MODES) do
+    mobModes[name] = mode
+end
+
+-- Muat pilihan yang tersimpan (kalau executor mendukung readfile)
+pcall(function()
+    if isfile and readfile and isfile(MOB_MODES_FILE) then
+        local saved = game:GetService("HttpService"):JSONDecode(readfile(MOB_MODES_FILE))
+        if type(saved) == "table" then
+            for name, mode in pairs(saved) do
+                if mode == "off" or mode == "target" or mode == "avoid" or mode == "optional" then
+                    mobModes[name] = mode
+                end
+            end
+        end
+    end
+end)
+
+local function saveMobModes()
+    pcall(function()
+        if writefile then
+            writefile(MOB_MODES_FILE, game:GetService("HttpService"):JSONEncode(mobModes))
+        end
+    end)
+end
+
+local function isTargetMob(container)
+    local mobType = getMobType(container)
+    return mobType ~= nil and mobModes[mobType] == "target"
+end
+
+local function getMobPosition(container)
+    local mobType = getMobType(container)
+    local model = (mobType and container:FindFirstChild(mobType)) or container
+    if model:IsA("BasePart") then
+        return model.Position
+    end
+    if model:IsA("Model") then
+        local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+            or model:FindFirstChildWhichIsA("BasePart", true)
+        return part and part.Position
+    end
+    return nil
+end
+
+-- Hound yang di-lock masih ada & hidup?
+local function isLockedAlive(container)
+    if not container or not container.Parent then
+        return false
+    end
+    local humanoid = container:FindFirstChildWhichIsA("Humanoid", true)
+    return not humanoid or humanoid.Health > 0
+end
+
+-- Hound hidup terdekat di seluruh map
+-- Hound yang dilewati sementara: [container] = waktu boleh dipilih lagi
+local skippedHounds = {}
+
+-- Posisi semua mob yang dijauhi (dibaca ulang setiap kali mencari hound)
+local function getAvoidPositions()
+    local positions = {}
+    local folder = getMobFolder()
+    if not folder then
+        return positions
+    end
+    for _, container in ipairs(folder:GetChildren()) do
+        local mobType = getMobType(container)
+        if mobType and mobModes[mobType] == "avoid" then
+            local position = getMobPosition(container)
+            if position then
+                table.insert(positions, position)
+            end
+        end
+    end
+    -- Posisi pemain lain (mob dekat mereka = milik / incaran orang lain)
+    positions.players = {}
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= player and other.Character
+        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if otherRoot then
+            table.insert(positions.players, otherRoot.Position)
+        end
+    end
+    return positions
+end
+
+local function isNearAvoided(position, avoidPositions)
+    for _, avoid in ipairs(avoidPositions) do
+        if (avoid - position).Magnitude <= AVOID_RADIUS then
+            return true
+        end
+    end
+    for _, playerPosition in ipairs(avoidPlayerMobs and avoidPositions.players or {}) do
+        if (playerPosition - position).Magnitude <= MOB_NEAR_PLAYER_RADIUS then
+            return true -- mob ini dekat pemain lain: jangan diambil
+        end
+    end
+    return false
+end
+
+local function findNearestHound(fromPosition)
+    local folder = getMobFolder()
+    if not folder then
+        return nil, "Folder Mobs > Active tidak ditemukan"
+    end
+    local avoidPositions = getAvoidPositions()
+    local best, bestDistance = nil, math.huge
+    for _, container in ipairs(folder:GetChildren()) do
+        local skipUntil = skippedHounds[container]
+        if skipUntil and os.clock() >= skipUntil then
+            skippedHounds[container] = nil
+            skipUntil = nil
+        end
+        if not skipUntil and isTargetMob(container)
+            and isLockedAlive(container) then
+            local position = getMobPosition(container)
+            if position and not isNearAvoided(position, avoidPositions) then
+                local distance = (position - fromPosition).Magnitude
+                if distance < bestDistance then
+                    best, bestDistance = container, distance
+                end
+            end
+        end
+    end
+    return best, best and bestDistance
+end
+
+-- ==========================================================
+-- DROP: tandai RustyGear / ScrapMetal / Book (workspace.WorldItems)
+-- ==========================================================
+local function getItemPart(item)
+    if item:IsA("Model") then
+        return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return item:IsA("BasePart") and item or nil
+end
+
+-- Nama tampilan diambil dari label nama bawaan game:
+--   pickup_[id] > RarityLabel > Text  (properti Text)
+-- Kalau tidak ketemu, pakai nama PrimaryPart sebagai cadangan.
+local function getDisplayName(item, part)
+    local rarityLabel = item:FindFirstChild("RarityLabel", true)
+    if rarityLabel then
+        local textObject = rarityLabel:IsA("TextLabel") and rarityLabel
+            or rarityLabel:FindFirstChild("Text")
+            or rarityLabel:FindFirstChildWhichIsA("TextLabel", true)
+        if textObject and textObject:IsA("TextLabel") then
+            local text = textObject.Text:gsub("<[^>]+>", "") -- buang tag RichText kalau ada
+            if text ~= "" then
+                return text
+            end
+        end
+    end
+    local name = part and part.Name or item.Name
+    return (name:gsub("^Mat_", ""):gsub("Mesh$", ""))
+end
+
+-- Drop ini termasuk yang diawasi? Kembalikan warnanya
+local function getWatchColor(item, part, displayName)
+    -- Spasi dibuang supaya "Rusty Gear" tetap cocok dengan "RustyGear"
+    local check = (displayName .. "|" .. item.Name .. "|" .. (part and part.Name or "")):lower():gsub("%s", "")
+    for _, watch in ipairs(WATCH_DROPS) do
+        if check:find(watch.keyword:lower():gsub("%s", ""), 1, true) then
+            return watch.color
+        end
+    end
+    return nil
+end
+
+-- Semua drop yang diawasi dalam radius, urut terdekat
+-- includeAll = true: semua drop ikut (yang bukan utama diberi warna abu-abu)
+local function findWatchedDrops(fromPosition, radius, includeAll)
+    local folder = workspace:FindFirstChild("WorldItems")
+    local found = {}
+    if not folder then
+        return found
+    end
+    for _, item in ipairs(folder:GetChildren()) do
+        local part = getItemPart(item)
+        if part then
+            local distance = (part.Position - fromPosition).Magnitude
+            if distance <= radius then
+                local displayName = getDisplayName(item, part)
+                local color = getWatchColor(item, part, displayName)
+                    or (includeAll and Color3.fromRGB(200, 200, 200))
+                if color then
+                    table.insert(found, {
+                        item = item, part = part, name = displayName,
+                        color = color, distance = distance,
+                    })
+                end
+            end
+        end
+    end
+    table.sort(found, function(a, b)
+        return a.distance < b.distance
+    end)
+    return found
+end
+
+local dropMarks = {} -- [item] = { highlight, billboard, label }
+
+local function removeDropMark(item)
+    local mark = dropMarks[item]
+    if mark then
+        mark.highlight:Destroy()
+        mark.billboard:Destroy()
+        dropMarks[item] = nil
+    end
+end
+
+local function getDropMark(entry)
+    local mark = dropMarks[entry.item]
+    if mark then
+        return mark
+    end
+    local highlight = Instance.new("Highlight")
+    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+    highlight.FillTransparency = 0.5
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Adornee = entry.item
+    highlight.Parent = gui
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Size = UDim2.new(0, 200, 0, 32)
+    billboard.StudsOffset = Vector3.new(0, 2.5, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Adornee = entry.part
+    billboard.Parent = gui
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.TextStrokeTransparency = 0
+    label.Font = Enum.Font.SourceSansBold
+    label.TextSize = DROP_TEXT_SIZE
+    label.Parent = billboard
+
+    mark = { highlight = highlight, billboard = billboard, label = label }
+    dropMarks[entry.item] = mark
+    return mark
+end
+
+-- Perbarui tanda drop 2x per detik (jalan terus, walau hunt di-STOP)
+task.spawn(function()
+    while isAlive do
+        pcall(function()
+            local _, rootPart = getCharacter()
+            local keep = {}
+            if rootPart then
+                for index, entry in ipairs(findWatchedDrops(rootPart.Position, DROP_MARK_RADIUS)) do
+                    if index > MAX_DROP_MARKS then
+                        break
+                    end
+                    keep[entry.item] = true
+                    local mark = getDropMark(entry)
+                    mark.highlight.FillColor = entry.color
+                    mark.label.TextColor3 = entry.color
+                    mark.label.Text = entry.name
+                end
+            end
+            for item in pairs(dropMarks) do
+                if not keep[item] or not item.Parent then
+                    removeDropMark(item)
+                end
+            end
+        end)
+        task.wait(0.5)
+    end
+    for item in pairs(dropMarks) do
+        removeDropMark(item)
+    end
+end)
+
+-- Setelah hound mati: tunggu (diam, tidak diambil) sampai drop yang diawasi hilang
+local function waitForWatchedDrops()
+    local deadline = os.clock() + dropWaitMax
+    task.wait(0.5) -- beri waktu drop muncul setelah hound mati
+    while isActive and isAlive do
+        local _, rootPart = getCharacter()
+        if not rootPart then
+            return
+        end
+        local drops = findWatchedDrops(rootPart.Position, DROP_WAIT_RADIUS)
+        if #drops == 0 then
+            return -- semua sudah hilang
+        end
+        local left = deadline - os.clock()
+        if left <= 0 then
+            setStatus("Drop tidak hilang, lanjut cari hound")
+            return
+        end
+        setStatus(string.format("Tunggu drop %s hilang (%d item, %.0f dtk) | kill %d",
+            drops[1].name, #drops, left, kills))
+        if not waitFor(0.3) then
+            return
+        end
+    end
+end
+
+-- ==========================================================
+-- PATH (sekali hitung, satu objek Path dipakai ulang)
+-- ==========================================================
+local sharedPath = PathfindingService:CreatePath({
+    AgentRadius = 2,
+    AgentHeight = 5,
+    AgentCanJump = true,
+})
+
+local function getWaypoints(fromPosition, toPosition)
+    local points = {}
+    local ok = pcall(function()
+        sharedPath:ComputeAsync(fromPosition, toPosition)
+    end)
+    if ok and sharedPath.Status == Enum.PathStatus.Success then
+        for _, waypoint in ipairs(sharedPath:GetWaypoints()) do
+            table.insert(points, {
+                position = waypoint.Position,
+                jump = waypoint.Action == Enum.PathWaypointAction.Jump,
+            })
+        end
+    end
+    if #points == 0 then
+        table.insert(points, { position = toPosition, jump = false })
+    end
+    return points
+end
+
+local function pressJump()
+    pressKey(Enum.KeyCode.Space)
+end
+
+-- ==========================================================
+-- PENANDA GRUP: hound yang sedang dituju merah, sisanya oranye
+-- ==========================================================
+local groupHighlights = {}
+local function markGroup(group, current)
+    for i = 1, math.max(GROUP_EXTRA + 1, 5) do
+        local highlight = groupHighlights[i]
+        if not highlight then
+            highlight = Instance.new("Highlight")
+            highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+            highlight.FillTransparency = 0.5
+            highlight.Parent = gui
+            groupHighlights[i] = highlight
+        end
+        local hound = group and group[i]
+        highlight.Adornee = hound
+        highlight.Enabled = hound ~= nil and hound.Parent ~= nil
+        highlight.FillColor = hound == current and Color3.fromRGB(255, 70, 70) or Color3.fromRGB(255, 160, 40)
+    end
+end
+
+-- Hound 1 (terdekat) + maks GROUP_EXTRA hound lain dalam GROUP_RADIUS dari hound 1
+local function buildGroup(lead)
+    local group = { lead }
+    local leadPosition = getMobPosition(lead)
+    local folder = getMobFolder()
+    if not leadPosition or not folder then
+        return group
+    end
+    local avoidPositions = getAvoidPositions()
+    local nearby = {}
+    for _, container in ipairs(folder:GetChildren()) do
+        if container ~= lead and not skippedHounds[container]
+            and isTargetMob(container) and isLockedAlive(container) then
+            local position = getMobPosition(container)
+            local distance = position and (position - leadPosition).Magnitude
+            if distance and distance <= GROUP_RADIUS and not isNearAvoided(position, avoidPositions) then
+                table.insert(nearby, { hound = container, distance = distance })
+            end
+        end
+    end
+    table.sort(nearby, function(x, y)
+        return x.distance < y.distance
+    end)
+    for i = 1, math.min(GROUP_EXTRA, #nearby) do
+        table.insert(group, nearby[i].hound)
+    end
+    return group
+end
+
+-- Hound 1 = "terdekat + terbanyak":
+-- kandidat = hound yang jaraknya <= (jarak hound terdekat + NEAR_SLACK),
+-- lalu pilih kandidat yang punya hound lain terbanyak dalam GROUP_RADIUS (maks GROUP_EXTRA).
+-- Kalau jumlahnya sama, pilih yang lebih dekat.
+local function findBestLead(fromPosition)
+    local nearest, nearestDistance = findNearestHound(fromPosition)
+    if not nearest then
+        return nil, nearestDistance
+    end
+    local folder = getMobFolder()
+    local avoidPositions = getAvoidPositions()
+    local hounds = {}
+    for _, container in ipairs(folder:GetChildren()) do
+        if not skippedHounds[container] and isTargetMob(container)
+            and isLockedAlive(container) then
+            local position = getMobPosition(container)
+            if position and not isNearAvoided(position, avoidPositions) then
+                table.insert(hounds, {
+                    hound = container, position = position,
+                    distance = (position - fromPosition).Magnitude,
+                })
+            end
+        end
+    end
+
+    local best, bestCount, bestDistance = nearest, -1, math.huge
+    for _, candidate in ipairs(hounds) do
+        if candidate.distance <= nearestDistance + NEAR_SLACK then
+            local count = 0
+            for _, other in ipairs(hounds) do
+                if other ~= candidate and (other.position - candidate.position).Magnitude <= GROUP_RADIUS then
+                    count += 1
+                end
+            end
+            count = math.min(count, GROUP_EXTRA) -- lebih dari batas maks tidak dihitung lebih
+            if count > bestCount or (count == bestCount and candidate.distance < bestDistance) then
+                best, bestCount, bestDistance = candidate.hound, count, candidate.distance
+            end
+        end
+    end
+    return best, bestDistance
+end
+
+-- ==========================================================
+-- GRUP 4 ARAH: dari hound patokan, cari 1 hound terdekat di tiap arah
+-- (depan / kanan / kiri / belakang), relatif terhadap arah kita datang.
+-- Depan = arah dari karakter ke hound patokan.
+-- ==========================================================
+local function buildDirectionalGroup(anchor, fromPosition)
+    local anchorPosition = getMobPosition(anchor)
+    local result = { anchor = anchor, anchorPosition = anchorPosition }
+    local folder = getMobFolder()
+    if not anchorPosition or not folder then
+        return result
+    end
+    local forward = (anchorPosition - fromPosition) * Vector3.new(1, 0, 1)
+    forward = forward.Magnitude > 0.5 and forward.Unit or Vector3.new(0, 0, -1)
+    local right = forward:Cross(Vector3.yAxis)
+
+    local avoidPositions = getAvoidPositions()
+    local best = {} -- [arah] = { hound, distance }
+    for _, container in ipairs(folder:GetChildren()) do
+        if container ~= anchor and not skippedHounds[container] and isTargetMob(container)
+            and isLockedAlive(container) then
+            local position = getMobPosition(container)
+            if position and not isNearAvoided(position, avoidPositions) then
+                local offset = (position - anchorPosition) * Vector3.new(1, 0, 1)
+                local distance = offset.Magnitude
+                if distance <= GROUP_RADIUS and distance > 0.5 then
+                    local f, r = offset:Dot(forward), offset:Dot(right)
+                    local direction
+                    if math.abs(f) >= math.abs(r) then
+                        direction = f >= 0 and "front" or "back"
+                    else
+                        direction = r >= 0 and "right" or "left"
+                    end
+                    if not best[direction] or distance < best[direction].distance then
+                        best[direction] = { hound = container, distance = distance }
+                    end
+                end
+            end
+        end
+    end
+    for _, direction in ipairs({ "front", "right", "left", "back" }) do
+        result[direction] = best[direction] and best[direction].hound
+    end
+    return result
+end
+
+local DIRECTION_TEXT = { front = "depan", right = "kanan", left = "kiri", back = "belakang" }
+
+local function houndId(hound)
+    return hound.Name:match("_([^_]+)$") or "?"
+end
+
+-- ==========================================================
+-- JALAN 1 LANGKAH (dipanggil tiap frame) ke posisi target pakai W + path
+-- ==========================================================
+local function newWalker()
+    return { waypoints = nil, index = 1, nextCheck = 0, target = nil }
+end
+
+-- Ada mob "Opsional" dalam OPTIONAL_RADIUS dari posisi ini? Hasil: jarak terdekat atau nil
+local function nearestOptionalMob(position)
+    local folder = getMobFolder()
+    if not folder then
+        return nil
+    end
+    local best = nil
+    for _, container in ipairs(folder:GetChildren()) do
+        local mobType = getMobType(container)
+        if mobType and mobModes[mobType] == "optional" and isLockedAlive(container) then
+            local mobPosition = getMobPosition(container)
+            local distance = mobPosition and (mobPosition - position).Magnitude
+            if distance and distance <= OPTIONAL_RADIUS and (not best or distance < best) then
+                best = distance
+            end
+        end
+    end
+    return best
+end
+
+local nextOptionalHit = 0
+
+local function walkStep(walker, root, target, targetPosition)
+    -- Ganti target atau target pindah jauh -> path baru
+    local pathEnd = walker.waypoints and walker.waypoints[#walker.waypoints].position
+    if walker.target ~= target or not walker.waypoints
+        or (pathEnd - targetPosition).Magnitude > REPATH_DISTANCE then
+        walker.target = target
+        walker.waypoints, walker.index = getWaypoints(root.Position, targetPosition), 1
+        aimCamera(root, walker.waypoints[1].position)
+    end
+    local waypoints = walker.waypoints
+    waypoints[#waypoints].position = targetPosition -- ujung path ikut posisi hound
+
+    -- Waypoint tercapai: lanjut ke berikutnya dan BELOK di sini
+    local point = waypoints[walker.index]
+    local flat = ((point.position - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+    if flat < WAYPOINT_REACHED and walker.index < #waypoints then
+        walker.index += 1
+        point = waypoints[walker.index]
+        if point.jump then
+            pressJump() -- lompat HANYA kalau path minta
+        end
+        aimCamera(root, point.position)
+    end
+
+    -- Cek arah beberapa kali per detik saja
+    if os.clock() >= walker.nextCheck then
+        walker.nextCheck = os.clock() + CHECK_GAP
+        turnIfNeeded(root, point.position)
+
+        -- Mob "Opsional" dekat jalur: tekan E sambil tetap jalan (tidak berhenti/mengejar)
+        if os.clock() >= nextOptionalHit and nearestOptionalMob(root.Position) then
+            pressKey(ATTACK_KEY)
+            nextOptionalHit = os.clock() + attackGap
+        end
+    end
+    holdW(true)
+end
+
+-- ==========================================================
+-- AMBIL DROP: jalan kaki (W + path) ke drop, lalu ambil lewat remote pickup game
+-- (sama seperti miner: ReplicatedStorage.Remotes.Inventory.RequestPickupItem,
+--  dikirim saat sudah berdiri di samping drop)
+-- ==========================================================
+local givenUpDrops = {} -- [item] = true: gagal diambil, tidak dicoba lagi
+local picked = 0
+
+local function getPickupRemote()
+    local remotes = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+    local inventory = remotes and remotes:FindFirstChild("Inventory")
+    return inventory and inventory:FindFirstChild("RequestPickupItem")
+end
+
+local function requestPickup(item)
+    local remote = getPickupRemote()
+    local pickupId = item.Name:sub(1, 7) == "pickup_" and item.Name or item:GetAttribute("pickupId")
+    if not remote or type(pickupId) ~= "string" then
+        return false
+    end
+    return (pcall(function()
+        remote:FireServer({ pickupId = pickupId })
+    end))
+end
+
+-- ==========================================================
+-- PAUSE SAAT ADA PEMAIN DEKAT
+-- ==========================================================
+-- Pemain lain terdekat dalam radius. Hasil: pemain, jarak (atau nil)
+local function nearestOtherPlayer(radius)
+    local _, myRoot = getCharacter()
+    if not myRoot then
+        return nil
+    end
+    local best, bestDistance = nil, radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= player and other.Character
+        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if otherRoot then
+            local distance = (otherRoot.Position - myRoot.Position).Magnitude
+            if distance <= bestDistance then
+                best, bestDistance = other, distance
+            end
+        end
+    end
+    return best, best and bestDistance
+end
+
+-- Kalau ada pemain dekat: tahan di sini sampai pemain menjauh.
+-- Hasil: berapa detik dijeda (dipakai untuk memperpanjang batas waktu)
+-- [pemain] = sejak kapan dia terus berada dalam radius dekat kita
+local playerNearSince = {}
+
+-- Pemain yang sudah >= APPROACH_TIME detik terus dekat kita (atau nil).
+-- Pemain yang keluar radius direset hitungannya.
+local function playerStayingNear()
+    local _, myRoot = getCharacter()
+    if not myRoot then
+        return nil
+    end
+    local now = os.clock()
+    local stillNear = {}
+    local longest, longestTime = nil, 0
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= player and other.Character
+        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if otherRoot and (otherRoot.Position - myRoot.Position).Magnitude <= PAUSE_PLAYER_RADIUS then
+            stillNear[other] = true
+            playerNearSince[other] = playerNearSince[other] or now
+            local duration = now - playerNearSince[other]
+            if duration > longestTime then
+                longest, longestTime = other, duration
+            end
+        end
+    end
+    for other in pairs(playerNearSince) do
+        if not stillNear[other] then
+            playerNearSince[other] = nil -- keluar radius: hitungan diulang
+        end
+    end
+    if longest and longestTime >= APPROACH_TIME then
+        return longest
+    end
+    return nil, longest, longestTime
+end
+
+local function pauseIfPlayerNear()
+    if not PAUSE_ON_PLAYER or not isActive then
+        return 0
+    end
+    -- Ada pemain dekat tapi belum 20 detik: TETAP JALAN (tidak pause)
+    local other = playerStayingNear()
+    if not other then
+        return 0
+    end
+
+    local pausedAt = os.clock()
+    toggleButton.Text = "PAUSE"
+    toggleButton.BackgroundColor3 = Color3.fromRGB(190, 130, 20)
+    local walker = newWalker()
+    local fleeTarget, nextAim = nil, 0
+    while isActive and isAlive do
+        local near, distance = nearestOtherPlayer(PAUSE_PLAYER_RADIUS)
+        if not near then
+            break
+        end
+        local _, root = getCharacter()
+        local nearRoot = near.Character and near.Character:FindFirstChild("HumanoidRootPart")
+        local fleeing = os.clock() - pausedAt < FLEE_TIME
+
+        if fleeing and root and nearRoot then
+            -- 1. Jauhi dulu: jalan berlawanan arah dari pemain (tidak menyerang)
+            if not fleeTarget or os.clock() >= nextAim then
+                local away = (root.Position - nearRoot.Position) * Vector3.new(1, 0, 1)
+                away = away.Magnitude > 0.5 and away.Unit or Vector3.new(0, 0, 1)
+                fleeTarget = root.Position + away * FLEE_DISTANCE
+                nextAim = os.clock() + 1
+            end
+            walkStep(walker, root, "flee", fleeTarget)
+            setStatus(string.format("PAUSE: menjauhi %s (%.0f stud) | %.0f dtk",
+                near.DisplayName, distance, FLEE_TIME - (os.clock() - pausedAt)))
+            task.wait()
+        else
+            -- 2. Sudah 15 detik tetap dekat: diam & tunggu sampai keluar radius
+            holdW(false)
+            setStatus(string.format("PAUSE: %s masih dekat (%.0f stud), tunggu keluar radius %d",
+                near.DisplayName, distance, PAUSE_PLAYER_RADIUS))
+            task.wait(0.5)
+        end
+    end
+    holdW(false)
+    if isActive then
+        toggleButton.Text = "STOP"
+        toggleButton.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
+        setStatus("Lanjut: pemain sudah menjauh")
+    end
+    return os.clock() - pausedAt
+end
+
+local function collectWatchedDrops(skipAppearWait)
+    if not skipAppearWait then
+        task.wait(0.5) -- beri waktu drop muncul setelah mob mati
+    end
+    local walker = newWalker()
+    while isActive and isAlive do
+        local _, root = getCharacter()
+        if not root then
+            return
+        end
+        -- Drop terdekat yang belum pernah gagal diambil
+        local drop = nil
+        for _, entry in ipairs(findWatchedDrops(root.Position, DROP_WAIT_RADIUS, collectMode == "all")) do
+            if not givenUpDrops[entry.item] then
+                drop = entry
+                break
+            end
+        end
+        if not drop then
+            holdW(false)
+            return -- tidak ada lagi drop yang perlu diambil
+        end
+
+        -- 1. Jalan ke drop
+        local deadline = os.clock() + dropWaitMax
+        while drop.item.Parent and isActive and isAlive and os.clock() < deadline do
+            deadline += pauseIfPlayerNear()
+            local _, r = getCharacter()
+            if not r then
+                break
+            end
+            local d = ((drop.part.Position - r.Position) * Vector3.new(1, 0, 1)).Magnitude
+            if d <= PICKUP_DISTANCE then
+                break
+            end
+            walkStep(walker, r, drop.item, drop.part.Position)
+            setStatus(string.format("Jalan ke drop %s (%.0f stud) | ambil %d", drop.name, d, picked))
+            task.wait()
+        end
+        holdW(false)
+        if not isActive or not isAlive then
+            return
+        end
+
+        -- 2. Ambil (kirim ulang beberapa kali dengan jeda sampai drop hilang)
+        if drop.item.Parent then
+            local _, r = getCharacter()
+            local close = r and ((drop.part.Position - r.Position) * Vector3.new(1, 0, 1)).Magnitude <= PICKUP_DISTANCE
+            if close then
+                setStatus("Ambil " .. drop.name)
+                for _ = 1, PICKUP_MAX_TRY do
+                    if not drop.item.Parent then
+                        break
+                    end
+                    if not requestPickup(drop.item) then
+                        setStatus("Remote pickup tidak ditemukan")
+                        break
+                    end
+                    if not waitFor(PICKUP_RETRY) then
+                        return
+                    end
+                end
+            end
+        end
+
+        if drop.item.Parent then
+            givenUpDrops[drop.item] = true -- gagal / kelamaan: lewati
+            setStatus("Gagal ambil " .. drop.name .. ", lewati")
+        else
+            picked += 1
+        end
+    end
+end
+
+-- ==========================================================
+-- SATU GRUP: cari hound 1 > catat hound 2-4 > datangi 1,2,3,4 > spam E
+--            > sampai semua hilang > tunggu drop
+-- ==========================================================
+local function huntOnce()
+    local _, rootPart = getCharacter()
+    if not rootPart then
+        setStatus("Menunggu karakter...")
+        waitFor(1)
+        return
+    end
+
+    -- 0. PRIORITY PICK: sebelum cari mob berikutnya, ambil dulu drop prioritas
+    --    (RustyGear / ScrapMetal / Book / Christmas Stocking) yang dekat dengan kita
+    if #findWatchedDrops(rootPart.Position, DROP_WAIT_RADIUS, false) > 0 then
+        collectWatchedDrops(true)
+        if not isActive or not isAlive then
+            return
+        end
+        _, rootPart = getCharacter()
+        if not rootPart then
+            return
+        end
+    end
+
+    -- 1. Cari hound 1 (terdekat + gerombolan terbanyak), lalu catat hound lain di sekitarnya
+    -- SINGLE: mob incar terdekat saja | MULTI: terdekat + gerombolan terbanyak
+    local lead, distance
+    if singleTarget then
+        lead, distance = findNearestHound(rootPart.Position)
+    else
+        lead, distance = findBestLead(rootPart.Position)
+    end
+    if not lead then
+        setStatus(distance or "Tidak ada mob incar (cek MOB LIST), cari ulang...")
+        waitFor(EMPTY_WAIT)
+        return
+    end
+    -- Grup 4 arah dari hound patokan (posisi awal patokan dicatat = titik tengah)
+    -- SINGLE: tanpa grup 4 arah (hanya target itu saja)
+    local directional = singleTarget and {} or buildDirectionalGroup(lead, rootPart.Position)
+    local centerPosition = directional.anchorPosition
+    local group = { lead }
+    for _, direction in ipairs({ "front", "right", "left", "back" }) do
+        if directional[direction] then
+            table.insert(group, directional[direction])
+        end
+    end
+    local total = #group
+    local deadline = os.clock() + huntTimeout * total -- batas waktu = batas per hound x jumlah hound
+    local walker = newWalker()
+    local timedOut = false
+
+    local function aliveList()
+        local list = {}
+        for _, hound in ipairs(group) do
+            if isLockedAlive(hound) then
+                table.insert(list, hound)
+            end
+        end
+        return list
+    end
+
+    local nextStealCheck = 0
+    local function shouldStop()
+        deadline += pauseIfPlayerNear() -- waktu pause tidak dihitung
+        if not isActive or not isAlive then
+            return true
+        end
+        if os.clock() > deadline then
+            timedOut = true
+            return true
+        end
+        -- Preventif: target kita didekati pemain lain (rebutan) -> tinggalkan grup ini
+        if avoidPlayerMobs and os.clock() >= nextStealCheck then
+            nextStealCheck = os.clock() + 0.5
+            local avoid = getAvoidPositions()
+            for _, hound in ipairs(group) do
+                local position = isLockedAlive(hound) and getMobPosition(hound)
+                if position then
+                    for _, playerPosition in ipairs(avoid.players) do
+                        if (playerPosition - position).Magnitude <= MOB_NEAR_PLAYER_RADIUS then
+                            timedOut = true -- yang masih hidup dilewati (masuk daftar skip)
+                            setStatus("Target didekati pemain lain, cari target lain")
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    -- 2. Datangi: patokan > depan > kanan > kiri (belakang dilewati, kita datang dari sana)
+    --    lalu balik ke posisi awal patokan (titik tengah) supaya hound ngumpul ngejar kita
+    -- WARRIOR: tidak mendatangi mob satu per satu (langsung ke tengah gerombolan).
+    -- HOUND  : patokan > depan > kanan > kiri, lalu balik ke tengah.
+    local route = {}
+    if not warriorMode then
+        route = { { hound = lead, label = "patokan" } }
+        for _, direction in ipairs({ "front", "right", "left" }) do
+            if directional[direction] then
+                table.insert(route, { hound = directional[direction], label = DIRECTION_TEXT[direction] })
+            end
+        end
+    end
+
+    for order, stop in ipairs(route) do
+        local hound = stop.hound
+        while isLockedAlive(hound) and not shouldStop() do
+            local _, root = getCharacter()
+            local position = getMobPosition(hound)
+            if not root or not position then
+                break
+            end
+            local houndDistance = (position - root.Position).Magnitude
+            if houndDistance <= ATTACK_RANGE then
+                break -- sudah sampai, lanjut ke arah berikutnya
+            end
+            markGroup(group, hound)
+            walkStep(walker, root, hound, position)
+            setStatus(string.format("Ke %s %d/%d #%s (%.0f stud) | kill %d",
+                stop.label, order, #route, houndId(hound), houndDistance, kills))
+            task.wait()
+        end
+        if shouldStop() then
+            break
+        end
+    end
+
+    -- Balik ke titik tengah (posisi awal patokan), hanya kalau tadi ada arah lain yang didatangi
+    if centerPosition and #route > 1 and not shouldStop() then
+        while not shouldStop() do
+            local _, root = getCharacter()
+            if not root then
+                break
+            end
+            local d = ((centerPosition - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+            if d <= WAYPOINT_REACHED then
+                break
+            end
+            markGroup(group, nil)
+            walkStep(walker, root, "center", centerPosition)
+            setStatus(string.format("Balik ke tengah (%.0f stud) | grup %d | kill %d", d, total, kills))
+            task.wait()
+        end
+        holdW(false)
+        walker.waypoints = nil
+    end
+
+    -- 3. Di tengah: spam E sampai semua hound grup hilang (kejar yang menjauh)
+    local nextAttack = 0
+    while not shouldStop() do
+        local alive = aliveList()
+        if #alive == 0 then
+            break
+        end
+        local _, root = getCharacter()
+        if not root then
+            break
+        end
+
+        -- Target = hound grup terdekat yang masih hidup
+        local target, targetPosition, targetDistance = nil, nil, math.huge
+        for _, hound in ipairs(alive) do
+            local position = getMobPosition(hound)
+            local d = position and (position - root.Position).Magnitude
+            if d and d < targetDistance then
+                target, targetPosition, targetDistance = hound, position, d
+            end
+        end
+        if not target then
+            break
+        end
+        markGroup(group, target)
+
+        -- Target 1: jarak DATAR ke mob (tinggi badan mob tidak dihitung, supaya tidak
+        -- maju-maju terus ke mob yang tinggi), berdiri dekat lalu diam & serang
+        targetDistance = ((targetPosition - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+        local attackRange, stayRange, walkTarget = WARRIOR.SINGLE_ARRIVE, WARRIOR.SINGLE_STAY, target
+        if not warriorMode then
+            attackRange, stayRange = ATTACK_RANGE, CHASE_RANGE -- HOUND: jarak serang lama
+        end
+        -- Mob >= 2: tuju TITIK TENGAH semua mob grup yang hidup (rata-rata posisi)
+        local centered = false
+        if WARRIOR.CENTER_ENABLED and warriorMode and #alive >= 2 then
+            local sum, n = Vector3.zero, 0
+            for _, hound in ipairs(alive) do
+                local position = getMobPosition(hound)
+                if position then
+                    sum += position
+                    n += 1
+                end
+            end
+            if n >= 2 then
+                targetPosition = sum / n
+                targetDistance = ((targetPosition - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+                attackRange, stayRange, walkTarget = WARRIOR.CENTER_ARRIVE, WARRIOR.CENTER_STAY, "center"
+                centered = true
+            end
+        end
+
+        if targetDistance <= attackRange or (not wHeld and targetDistance <= stayRange) then
+            if wHeld then
+                holdW(false)
+                aimCamera(root, targetPosition) -- hadap hound sekali saat berhenti
+            end
+            walker.waypoints = nil
+            -- Tetap menghadap mob terdekat (kamera dibetulkan kalau meleset > 40 derajat)
+            if os.clock() >= (walker.nextFace or 0) then
+                walker.nextFace = os.clock() + 0.5
+                local _, nearestPosition = target, getMobPosition(target)
+                if nearestPosition then
+                    turnIfNeeded(root, nearestPosition)
+                end
+            end
+            if BUFF_ENABLED and not warriorMode and os.clock() >= nextBuff then
+                -- Buff: 2 > TAHAN E 6 detik > 1, lalu lanjut spam E dengan skill damage
+                setStatus(string.format("Pakai skill 2 (tahan E %d dtk)", BUFF_HOLD_TIME))
+                pressKey(BUFF_KEY)
+                if not waitFor(SWITCH_GAP) then break end
+                VirtualInputManager:SendKeyEvent(true, ATTACK_KEY, false, game) -- E ditekan
+                local held = waitFor(BUFF_HOLD_TIME)
+                VirtualInputManager:SendKeyEvent(false, ATTACK_KEY, false, game) -- E dilepas (selalu)
+                if not held then break end
+                if not waitFor(SWITCH_GAP) then break end
+                pressKey(DAMAGE_KEY)
+                if not waitFor(SWITCH_GAP) then break end
+                nextBuff = os.clock() + BUFF_INTERVAL
+                nextAttack = os.clock()
+            else
+                if os.clock() >= nextAttack then
+                    pressKey(ATTACK_KEY)
+                    nextAttack = os.clock() + attackGap
+                end
+                -- WARRIOR: klik kiri juga, dengan jedanya sendiri
+                if WARRIOR.CLICK_ENABLED and warriorMode and os.clock() >= nextClick then
+                    clickLeft()
+                    nextClick = os.clock() + WARRIOR.CLICK_GAP
+                end
+            end
+            setStatus(string.format("Serang grup: sisa %d/%d | spam E | skill 2 lagi %.0f dtk | kill %d",
+                #alive, total, math.max(0, nextBuff - os.clock()), kills))
+        else
+            walkStep(walker, root, walkTarget, targetPosition)
+            if centered then
+                setStatus(string.format("Ke tengah %d mob (%.0f stud) | kill %d", #alive, targetDistance, kills))
+            else
+                setStatus(string.format("Kejar #%s (%.0f stud) | sisa %d/%d | kill %d",
+                    houndId(target), targetDistance, #alive, total, kills))
+            end
+        end
+        task.wait()
+    end
+
+    holdW(false)
+    markGroup(nil)
+
+    -- 4. Hitung yang mati, lewati yang kelamaan
+    local killed = 0
+    for _, hound in ipairs(group) do
+        if not isLockedAlive(hound) then
+            killed += 1
+        elseif timedOut then
+            skippedHounds[hound] = os.clock() + SKIP_TIME
+        end
+    end
+    kills += killed
+    if timedOut then
+        setStatus(string.format("Grup kelamaan: %d/%d mati, sisanya dilewati %d dtk", killed, total, SKIP_TIME))
+    end
+
+    -- 5. Ambil drop di sekitar (UTAMA = RustyGear/ScrapMetal/Book, SEMUA = semua drop)
+    if killed > 0 then
+        collectWatchedDrops()
+    end
+end
+
+-- ==========================================================
+-- WINDOW MOB LIST: scan jenis mob di Mobs.Active, atur Nonaktif / Incar / Hindari
+-- ==========================================================
+local MODE_INFO = {
+    off = { text = "Nonaktif", color = Color3.fromRGB(70, 70, 70) },
+    target = { text = "Incar", color = Color3.fromRGB(170, 40, 40) },
+    avoid = { text = "Hindari", color = Color3.fromRGB(190, 130, 20) },
+    optional = { text = "Opsional", color = Color3.fromRGB(40, 110, 170) },
+}
+local NEXT_MODE = { off = "target", target = "avoid", avoid = "optional", optional = "off" }
+
+local listFrame = Instance.new("Frame")
+listFrame.Size = UDim2.new(0, 240, 0, 300)
+listFrame.Position = UDim2.new(0, 470, 0, 100)
+listFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+listFrame.BorderSizePixel = 0
+listFrame.Visible = false
+listFrame.Parent = gui
+Instance.new("UICorner", listFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", listFrame)
+
+local listTitle = Instance.new("TextLabel")
+listTitle.Size = UDim2.new(1, -40, 0, 22)
+listTitle.Position = UDim2.new(0, 12, 0, 6)
+listTitle.BackgroundTransparency = 1
+listTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+listTitle.Font = Enum.Font.SourceSansBold
+listTitle.TextSize = 14
+listTitle.TextXAlignment = Enum.TextXAlignment.Left
+listTitle.Text = "MOB LIST (klik = ganti mode)"
+listTitle.Parent = listFrame
+
+local listClose = Instance.new("TextButton")
+listClose.Size = UDim2.new(0, 20, 0, 20)
+listClose.Position = UDim2.new(1, -26, 0, 7)
+listClose.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+listClose.BorderSizePixel = 0
+listClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+listClose.Font = Enum.Font.SourceSansBold
+listClose.TextSize = 12
+listClose.Text = "-"
+listClose.Parent = listFrame
+Instance.new("UICorner", listClose).CornerRadius = UDim.new(0, 4)
+
+local listScroll = Instance.new("ScrollingFrame")
+listScroll.Size = UDim2.new(1, -16, 1, -40)
+listScroll.Position = UDim2.new(0, 8, 0, 32)
+listScroll.BackgroundTransparency = 1
+listScroll.BorderSizePixel = 0
+listScroll.ScrollBarThickness = 4
+listScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+listScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+listScroll.Parent = listFrame
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 4)
+listLayout.SortOrder = Enum.SortOrder.Name
+listLayout.Parent = listScroll
+
+local mobRows = {} -- [jenis] = { row, nameLabel, modeButton }
+
+local function refreshModeButton(mobType)
+    local entry = mobRows[mobType]
+    if entry then
+        local info = MODE_INFO[mobModes[mobType] or "off"]
+        entry.modeButton.Text = info.text
+        entry.modeButton.BackgroundColor3 = info.color
+    end
+end
+
+local function getMobRow(mobType)
+    if mobRows[mobType] then
+        return mobRows[mobType]
+    end
+    local row = Instance.new("Frame")
+    row.Name = mobType -- urut abjad
+    row.Size = UDim2.new(1, -6, 0, 26)
+    row.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
+    row.BorderSizePixel = 0
+    row.Parent = listScroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Size = UDim2.new(1, -90, 1, 0)
+    nameLabel.Position = UDim2.new(0, 8, 0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+    nameLabel.Font = Enum.Font.SourceSans
+    nameLabel.TextSize = 13
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+    nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+    nameLabel.Parent = row
+
+    local modeButton = Instance.new("TextButton")
+    modeButton.Size = UDim2.new(0, 74, 0, 20)
+    modeButton.Position = UDim2.new(1, -80, 0, 3)
+    modeButton.BorderSizePixel = 0
+    modeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    modeButton.Font = Enum.Font.SourceSansBold
+    modeButton.TextSize = 12
+    modeButton.Parent = row
+    Instance.new("UICorner", modeButton).CornerRadius = UDim.new(0, 4)
+
+    mobRows[mobType] = { row = row, nameLabel = nameLabel, modeButton = modeButton }
+    table.insert(connections, modeButton.Activated:Connect(function()
+        mobModes[mobType] = NEXT_MODE[mobModes[mobType] or "off"]
+        refreshModeButton(mobType)
+        saveMobModes()
+    end))
+    refreshModeButton(mobType)
+    return mobRows[mobType]
+end
+
+-- Scan jenis mob tiap 2 detik. Jenis yang sudah tidak ada tetap di daftar (jumlah 0)
+-- supaya pilihan modenya tidak hilang.
+task.spawn(function()
+    while isAlive do
+        pcall(function()
+            local counts = {}
+            local folder = getMobFolder()
+            if folder then
+                for _, container in ipairs(folder:GetChildren()) do
+                    local mobType = getMobType(container)
+                    if mobType then
+                        counts[mobType] = (counts[mobType] or 0) + 1
+                    end
+                end
+            end
+            for mobType in pairs(counts) do
+                getMobRow(mobType)
+            end
+            for mobType, entry in pairs(mobRows) do
+                entry.nameLabel.Text = string.format("%s (%d)", mobType, counts[mobType] or 0)
+            end
+        end)
+        task.wait(2)
+    end
+end)
+
+local function toggleMobList()
+    listFrame.Visible = not listFrame.Visible
+end
+table.insert(connections, mobListButton.Activated:Connect(toggleMobList))
+table.insert(connections, collectButton.Activated:Connect(function()
+    collectMode = collectMode == "all" and "main" or "all"
+    refreshCollectButton()
+end))
+table.insert(connections, listClose.Activated:Connect(toggleMobList))
+
+-- ==========================================================
+-- WINDOW PLAYER DETECTOR: pemain lain dalam PLAYER_RADIUS stud (urut terdekat)
+-- ==========================================================
+local PLAYER_RADIUS = 200
+
+local playerFrame = Instance.new("Frame")
+playerFrame.Size = UDim2.new(0, 230, 0, 220)
+playerFrame.Position = UDim2.new(0, 720, 0, 100)
+playerFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+playerFrame.BorderSizePixel = 0
+playerFrame.Visible = false
+playerFrame.Parent = gui
+Instance.new("UICorner", playerFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", playerFrame)
+
+local playerTitle = Instance.new("TextLabel")
+playerTitle.Size = UDim2.new(1, -40, 0, 22)
+playerTitle.Position = UDim2.new(0, 12, 0, 6)
+playerTitle.BackgroundTransparency = 1
+playerTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+playerTitle.Font = Enum.Font.SourceSansBold
+playerTitle.TextSize = 14
+playerTitle.TextXAlignment = Enum.TextXAlignment.Left
+playerTitle.Text = "PLAYER DETECTOR (" .. PLAYER_RADIUS .. " stud)"
+playerTitle.Parent = playerFrame
+
+local playerClose = Instance.new("TextButton")
+playerClose.Size = UDim2.new(0, 20, 0, 20)
+playerClose.Position = UDim2.new(1, -26, 0, 7)
+playerClose.BackgroundColor3 = Color3.fromRGB(90, 90, 90)
+playerClose.BorderSizePixel = 0
+playerClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+playerClose.Font = Enum.Font.SourceSansBold
+playerClose.TextSize = 12
+playerClose.Text = "-"
+playerClose.Parent = playerFrame
+Instance.new("UICorner", playerClose).CornerRadius = UDim.new(0, 4)
+
+local playerScroll = Instance.new("ScrollingFrame")
+playerScroll.Size = UDim2.new(1, -16, 1, -40)
+playerScroll.Position = UDim2.new(0, 8, 0, 32)
+playerScroll.BackgroundTransparency = 1
+playerScroll.BorderSizePixel = 0
+playerScroll.ScrollBarThickness = 4
+playerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+playerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+playerScroll.Parent = playerFrame
+
+local playerLayout = Instance.new("UIListLayout")
+playerLayout.Padding = UDim.new(0, 3)
+playerLayout.SortOrder = Enum.SortOrder.LayoutOrder
+playerLayout.Parent = playerScroll
+
+local playerRows = {}
+local function getPlayerRow(index)
+    if playerRows[index] then
+        return playerRows[index]
+    end
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -6, 0, 22)
+    label.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
+    label.BorderSizePixel = 0
+    label.TextColor3 = Color3.fromRGB(230, 230, 230)
+    label.Font = Enum.Font.SourceSans
+    label.TextSize = 13
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextTruncate = Enum.TextTruncate.AtEnd
+    label.LayoutOrder = index
+    label.Parent = playerScroll
+    Instance.new("UICorner", label).CornerRadius = UDim.new(0, 4)
+    Instance.new("UIPadding", label).PaddingLeft = UDim.new(0, 8)
+    playerRows[index] = label
+    return label
+end
+
+-- Perbarui daftar tiap 1 detik (hanya saat window terbuka)
+task.spawn(function()
+    while isAlive do
+        if playerFrame.Visible then
+            pcall(function()
+                local _, myRoot = getCharacter()
+                local nearby = {}
+                if myRoot then
+                    for _, other in ipairs(Players:GetPlayers()) do
+                        local character = other ~= player and other.Character
+                        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+                        if otherRoot then
+                            local distance = (otherRoot.Position - myRoot.Position).Magnitude
+                            if distance <= PLAYER_RADIUS then
+                                table.insert(nearby, { player = other, distance = distance })
+                            end
+                        end
+                    end
+                end
+                table.sort(nearby, function(a, b)
+                    return a.distance < b.distance
+                end)
+
+                for i, entry in ipairs(nearby) do
+                    local row = getPlayerRow(i)
+                    row.Visible = true
+                    local p = entry.player
+                    local name = p.DisplayName ~= p.Name and (p.DisplayName .. " (@" .. p.Name .. ")") or p.Name
+                    row.Text = string.format("%.0f stud  |  %s", entry.distance, name)
+                    -- Makin dekat makin merah
+                    row.TextColor3 = entry.distance <= 25 and Color3.fromRGB(255, 110, 110)
+                        or entry.distance <= 45 and Color3.fromRGB(255, 200, 100)
+                        or Color3.fromRGB(230, 230, 230)
+                end
+                for i = #nearby + 1, #playerRows do
+                    playerRows[i].Visible = false
+                end
+                if #nearby == 0 then
+                    local row = getPlayerRow(1)
+                    row.Visible = true
+                    row.Text = "Tidak ada pemain dalam " .. PLAYER_RADIUS .. " stud"
+                    row.TextColor3 = Color3.fromRGB(150, 150, 150)
+                end
+                playerTitle.Text = string.format("PLAYER DETECTOR (%d stud) | %d", PLAYER_RADIUS, #nearby)
+            end)
+        end
+        task.wait(1)
+    end
+end)
+
+local function togglePlayerDetector()
+    playerFrame.Visible = not playerFrame.Visible
+end
+table.insert(connections, playerButton.Activated:Connect(togglePlayerDetector))
+table.insert(connections, playerClose.Activated:Connect(togglePlayerDetector))
+
+-- ==========================================================
+-- WINDOW MOB COUNT: lihat mob di sekitar, PANTAU yang dipilih saja
+-- ==========================================================
+--   SCAN   = sekali hitung semua jenis mob dalam radius (hasil diam, tidak diperbarui)
+--   PANTAU = centang jenis mob > hanya jenis yang dipantau yang dihitung ulang tiap
+--            1 detik (dan hanya saat window terbuka), supaya ringan.
+--   Jenis yang dipantau tampil paling atas (hijau), hasil scan lain di bawahnya.
+local MOB_COUNT_RADIUS = 100
+
+local countFrame = Instance.new("Frame")
+countFrame.Size = UDim2.new(0, 240, 0, 300)
+countFrame.Position = UDim2.new(0, 720, 0, 340)
+countFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+countFrame.BorderSizePixel = 0
+countFrame.Visible = false
+countFrame.Parent = gui
+Instance.new("UICorner", countFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", countFrame)
+
+local function countElement(className, props)
+    local object = Instance.new(className)
+    object.BorderSizePixel = 0
+    object.Font = Enum.Font.SourceSansBold
+    object.TextSize = 13
+    object.TextColor3 = Color3.fromRGB(255, 255, 255)
+    for key, value in pairs(props) do
+        object[key] = value
+    end
+    object.Parent = props.Parent or countFrame
+    if className ~= "TextLabel" then
+        Instance.new("UICorner", object).CornerRadius = UDim.new(0, 5)
+    end
+    return object
+end
+
+local countTitle = countElement("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "MOB COUNT",
+})
+local countClose = countElement("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-",
+})
+countElement("TextLabel", {
+    Size = UDim2.new(0, 70, 0, 26), Position = UDim2.new(0, 12, 0, 34),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Radius (stud)",
+})
+local countRadiusBox = countElement("TextBox", {
+    Size = UDim2.new(0, 50, 0, 26), Position = UDim2.new(0, 90, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(50, 50, 50), Font = Enum.Font.SourceSans,
+    Text = tostring(MOB_COUNT_RADIUS), ClearTextOnFocus = false,
+})
+local countScanButton = countElement("TextButton", {
+    Size = UDim2.new(0, 76, 0, 26), Position = UDim2.new(1, -88, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "SCAN",
+})
+
+local countScroll = Instance.new("ScrollingFrame")
+countScroll.Size = UDim2.new(1, -16, 1, -72)
+countScroll.Position = UDim2.new(0, 8, 0, 66)
+countScroll.BackgroundTransparency = 1
+countScroll.BorderSizePixel = 0
+countScroll.ScrollBarThickness = 4
+countScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+countScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+countScroll.Parent = countFrame
+local countLayout = Instance.new("UIListLayout")
+countLayout.Padding = UDim.new(0, 3)
+countLayout.SortOrder = Enum.SortOrder.LayoutOrder
+countLayout.Parent = countScroll
+
+local refreshCountRows -- dideklarasi dulu (dipakai tombol baris)
+local watchedTypes = {}  -- [jenis] = true: dipantau (dihitung ulang tiap 1 dtk)
+local scanResult = {}    -- [jenis] = jumlah dari SCAN terakhir (diam)
+local countRows = {}     -- [jenis] = { row, label, button }
+
+-- Hitung mob dalam radius. onlyTypes = tabel jenis (nil = semua jenis)
+local function countMobs(onlyTypes)
+    local counts = {}
+    local _, root = getCharacter()
+    local folder = getMobFolder()
+    local radius = tonumber(countRadiusBox.Text) or MOB_COUNT_RADIUS
+    if not root or not folder then
+        return counts
+    end
+    for _, container in ipairs(folder:GetChildren()) do
+        local mobType = getMobType(container)
+        if mobType and (not onlyTypes or onlyTypes[mobType]) and isLockedAlive(container) then
+            local position = getMobPosition(container)
+            if position and (position - root.Position).Magnitude <= radius then
+                counts[mobType] = (counts[mobType] or 0) + 1
+            end
+        end
+    end
+    return counts
+end
+
+local function getCountRow(mobType)
+    local entry = countRows[mobType]
+    if entry then
+        return entry
+    end
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 26)
+    row.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
+    row.BorderSizePixel = 0
+    row.Parent = countScroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+    local label = countElement("TextLabel", {
+        Size = UDim2.new(1, -80, 1, 0), Position = UDim2.new(0, 8, 0, 0),
+        BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        Parent = row,
+    })
+    local button = countElement("TextButton", {
+        Size = UDim2.new(0, 66, 0, 20), Position = UDim2.new(1, -72, 0, 3),
+        TextSize = 11, Parent = row,
+    })
+    entry = { row = row, label = label, button = button }
+    countRows[mobType] = entry
+    table.insert(connections, button.Activated:Connect(function()
+        watchedTypes[mobType] = not watchedTypes[mobType] or nil
+        refreshCountRows()
+    end))
+    return entry
+end
+
+-- Gambar ulang daftar: dipantau di atas (hijau), hasil scan di bawah
+refreshCountRows = function()
+    local shown = {}
+    for mobType in pairs(watchedTypes) do
+        shown[mobType] = true
+    end
+    for mobType in pairs(scanResult) do
+        shown[mobType] = true
+    end
+    local live = next(watchedTypes) and countMobs(watchedTypes) or {}
+
+    local order = {}
+    for mobType in pairs(shown) do
+        table.insert(order, mobType)
+    end
+    table.sort(order, function(a, b)
+        local wa, wb = watchedTypes[a] and 0 or 1, watchedTypes[b] and 0 or 1
+        if wa ~= wb then
+            return wa < wb
+        end
+        return a < b
+    end)
+
+    for mobType, entry in pairs(countRows) do
+        if not shown[mobType] then
+            entry.row.Visible = false
+        end
+    end
+    local totalWatched = 0
+    for index, mobType in ipairs(order) do
+        local entry = getCountRow(mobType)
+        entry.row.Visible = true
+        entry.row.LayoutOrder = index
+        local watched = watchedTypes[mobType]
+        local count = watched and (live[mobType] or 0) or scanResult[mobType] or 0
+        if watched then
+            totalWatched += count
+        end
+        entry.label.Text = string.format("%s: %d%s", mobType, count, watched and "" or " (scan)")
+        entry.label.TextColor3 = watched and Color3.fromRGB(140, 255, 140) or Color3.fromRGB(200, 200, 200)
+        entry.button.Text = watched and "STOP PANTAU" or "PANTAU"
+        entry.button.BackgroundColor3 = watched and Color3.fromRGB(110, 40, 40) or Color3.fromRGB(30, 100, 50)
+    end
+    countTitle.Text = string.format("MOB COUNT | dipantau: %d", totalWatched)
+end
+
+table.insert(connections, countScanButton.Activated:Connect(function()
+    scanResult = countMobs(nil)
+    refreshCountRows()
+end))
+
+-- Hitung ulang HANYA jenis yang dipantau, tiap 1 detik, saat window terbuka
+task.spawn(function()
+    while isAlive do
+        if countFrame.Visible and next(watchedTypes) then
+            pcall(refreshCountRows)
+        end
+        task.wait(1)
+    end
+end)
+
+local function toggleMobCount()
+    countFrame.Visible = not countFrame.Visible
+    if countFrame.Visible then
+        refreshCountRows()
+    end
+end
+table.insert(connections, mobCountButton.Activated:Connect(toggleMobCount))
+table.insert(connections, countClose.Activated:Connect(toggleMobCount))
+
+-- ==========================================================
+-- START / STOP
+-- ==========================================================
+local function loadSettings()
+    local gap = tonumber(inputGap.Text)
+    local timeout = tonumber(inputTimeout.Text)
+    local dropWait = tonumber(inputDropWait.Text)
+    if not gap or gap < 0.1 or not timeout or timeout < 5 or not dropWait or dropWait < 0 then
+        return false
+    end
+    attackGap, huntTimeout, dropWaitMax = gap, timeout, dropWait
+    -- Radius gather: hound sedekat ini satu sama lain = satu gerombolan
+    local groupRadius = tonumber(inputGroupRadius.Text)
+    if groupRadius and groupRadius > 0 then
+        GROUP_RADIUS = groupRadius
+    else
+        inputGroupRadius.Text = tostring(GROUP_RADIUS)
+    end
+    return true
+end
+
+local function stopHunt(reason)
+    if isActive then
+        -- Catat penyebab berhenti di console (F9), supaya kelihatan apa yang menghentikan
+        warn("[Auto Hunt Lite] berhenti: " .. tostring(reason or "tombol STOP / tombol 0"))
+    end
+    isActive = false
+    holdW(false)
+    markTarget(nil)
+    markGroup(nil)
+    toggleButton.Text = "START"
+    toggleButton.BackgroundColor3 = Color3.fromRGB(20, 120, 60)
+    setStatus(reason or "Berhenti")
+end
+
+local function startHunt()
+    if not loadSettings() then
+        setStatus("Input tidak valid (jeda >= 0.1, batas >= 5)")
+        return
+    end
+    isActive = true
+    toggleButton.Text = "STOP"
+    toggleButton.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
+end
+
+-- Anti dobel-klik / tombol kepencet berulang: toggle diabaikan kalau < 0.6 detik dari toggle terakhir
+local lastToggle = 0
+local function toggleHunt()
+    if os.clock() - lastToggle < 0.6 then
+        return
+    end
+    lastToggle = os.clock()
+    if isActive then
+        stopHunt()
+    else
+        startHunt()
+    end
+end
+
+local function stopScript()
+    stopHunt()
+    isAlive = false
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    gui:Destroy()
+    _G.StopAutoHuntLite = nil
+end
+_G.StopAutoHuntLite = stopScript
+
+-- Edit kolom TIDAK menghentikan script lagi. Nilai baru dipakai saat selesai mengetik;
+-- kalau tidak valid, kolom dikembalikan ke nilai sebelumnya.
+for _, box in ipairs({ inputGap, inputTimeout, inputDropWait, inputGroupRadius }) do
+    local before = box.Text
+    table.insert(connections, box.Focused:Connect(function()
+        before = box.Text
+    end))
+    table.insert(connections, box.FocusLost:Connect(function()
+        if not loadSettings() then
+            box.Text = before
+            loadSettings()
+            setStatus("Input tidak valid, dikembalikan")
+        end
+    end))
+end
+
+table.insert(connections, toggleButton.Activated:Connect(toggleHunt))
+table.insert(connections, exitButton.Activated:Connect(stopScript))
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or UserInputService:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.Zero then
+        toggleHunt()
+    elseif input.KeyCode == Enum.KeyCode.M then
+        toggleMobList()
+    elseif input.KeyCode == Enum.KeyCode.K then
+        toggleMobCount()
+    elseif input.KeyCode == Enum.KeyCode.P then
+        togglePlayerDetector()
+    elseif input.KeyCode == Enum.KeyCode.End then
+        stopScript()
+    end
+end))
+
+-- ==========================================================
+-- LOOP UTAMA
+-- ==========================================================
+task.spawn(function()
+    while isAlive do
+        if isActive then
+            pauseIfPlayerNear() -- jangan mulai cari mob kalau ada pemain dekat
+            local ok, err = pcall(huntOnce)
+            if not ok then
+                holdW(false)
+                warn("[Auto Hunt Lite] error: " .. tostring(err))
+                waitFor(1)
+            end
+        else
+            task.wait(0.2)
+        end
+    end
+end)
