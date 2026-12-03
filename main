@@ -54,7 +54,7 @@ local WARRIOR = {
 -- Buff: tiap BUFF_INTERVAL detik saat menyerang -> 2 (pilih skill shield/buff)
 --       > TAHAN E selama BUFF_HOLD_TIME detik > 1 (pilih skill damage lagi) > lanjut spam E
 local BUFF_ENABLED = true -- skill 2 tiap 45 dtk (HOUND & WARRIOR)
-local BUFF_INTERVAL = 45
+local BUFF_INTERVAL = 75
 local BUFF_KEY = Enum.KeyCode.Two
 local DAMAGE_KEY = Enum.KeyCode.Three          -- HOUND  : skill damage = 3 (spam E)
 local BUFF_HOLD_TIME = 4         -- lama E ditahan saat pakai skill 2 (detik)
