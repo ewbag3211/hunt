@@ -536,9 +536,50 @@ local function saveMobModes()
     end)
 end
 
+-- PRIORITAS MOB (urutan di MOB LIST, diatur dengan panah atas/bawah).
+-- Sebelum cari target, dipilih jenis "Incar" PALING ATAS yang masih ada di map;
+-- selama jenis itu ada, hanya jenis itu yang dikejar (tidak ke jenis lain dulu).
+-- enabled = true: mode PRIORITY | false: mode NORMAL (semua jenis Incar sama, seperti dulu)
+local PRIO = { file = "auto_hunt_mob_priority.json", order = {}, current = nil, enabled = true }
+pcall(function()
+    if isfile and readfile and isfile(PRIO.file) then
+        local data = game:GetService("HttpService"):JSONDecode(readfile(PRIO.file))
+        if type(data) == "table" then
+            PRIO.order = data
+        end
+    end
+end)
+function PRIO.save()
+    pcall(function()
+        if writefile then
+            writefile(PRIO.file, game:GetService("HttpService"):JSONEncode(PRIO.order))
+        end
+    end)
+end
+function PRIO.indexOf(mobType)
+    local index = table.find(PRIO.order, mobType)
+    if not index then
+        table.insert(PRIO.order, mobType) -- jenis baru = paling bawah
+        index = #PRIO.order
+    end
+    return index
+end
+function PRIO.move(mobType, step)
+    local index = PRIO.indexOf(mobType)
+    local other = index + step
+    if other >= 1 and other <= #PRIO.order then
+        PRIO.order[index], PRIO.order[other] = PRIO.order[other], PRIO.order[index]
+        PRIO.save()
+    end
+end
+
 local function isTargetMob(container)
     local mobType = getMobType(container)
-    return mobType ~= nil and mobModes[mobType] == "target"
+    if mobType == nil or mobModes[mobType] ~= "target" then
+        return false
+    end
+    -- Ada jenis prioritas yang sedang dikejar: jenis lain diabaikan dulu
+    return PRIO.current == nil or mobType == PRIO.current
 end
 
 local function getMobPosition(container)
@@ -1294,6 +1335,34 @@ local function huntOnce()
 
     -- 1. Cari hound 1 (terdekat + gerombolan terbanyak), lalu catat hound lain di sekitarnya
     -- SINGLE: mob incar terdekat saja | MULTI: terdekat + gerombolan terbanyak
+    -- Jenis "Incar" paling atas di MOB LIST yang masih ada (hidup, bukan di-skip)
+    -- (hanya di mode PRIORITY; mode NORMAL = semua jenis Incar dikejar seperti biasa)
+    PRIO.current = nil
+    if PRIO.enabled then
+        local folder = getMobFolder()
+        local present = {}
+        if folder then
+            local avoidPositions = getAvoidPositions()
+            for _, container in ipairs(folder:GetChildren()) do
+                local mobType = getMobType(container)
+                if mobType and mobModes[mobType] == "target" and not skippedHounds[container]
+                    and isLockedAlive(container) then
+                    local position = getMobPosition(container)
+                    if position and not isNearAvoided(position, avoidPositions) then
+                        present[mobType] = true
+                    end
+                end
+            end
+        end
+        local bestIndex = math.huge
+        for mobType in pairs(present) do
+            local index = PRIO.indexOf(mobType)
+            if index < bestIndex then
+                PRIO.current, bestIndex = mobType, index
+            end
+        end
+    end
+
     local lead, distance
     if singleTarget then
         lead, distance = findNearestHound(rootPart.Position)
@@ -1565,7 +1634,7 @@ local MODE_INFO = {
 local NEXT_MODE = { off = "target", target = "avoid", avoid = "optional", optional = "off" }
 
 local listFrame = Instance.new("Frame")
-listFrame.Size = UDim2.new(0, 240, 0, 300)
+listFrame.Size = UDim2.new(0, 240, 0, 330)
 listFrame.Position = UDim2.new(0, 470, 0, 100)
 listFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
 listFrame.BorderSizePixel = 0
@@ -1582,7 +1651,7 @@ listTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
 listTitle.Font = Enum.Font.SourceSansBold
 listTitle.TextSize = 14
 listTitle.TextXAlignment = Enum.TextXAlignment.Left
-listTitle.Text = "MOB LIST (klik = ganti mode)"
+listTitle.Text = "MOB LIST (atas = prioritas)"
 listTitle.Parent = listFrame
 
 local listClose = Instance.new("TextButton")
@@ -1598,8 +1667,41 @@ listClose.Parent = listFrame
 Instance.new("UICorner", listClose).CornerRadius = UDim.new(0, 4)
 
 local listScroll = Instance.new("ScrollingFrame")
-listScroll.Size = UDim2.new(1, -16, 1, -40)
-listScroll.Position = UDim2.new(0, 8, 0, 32)
+listScroll.Size = UDim2.new(1, -16, 1, -70)
+listScroll.Position = UDim2.new(0, 8, 0, 62)
+
+-- Tombol mode: [PRIORITY | NORMAL]
+do
+    local function modeTab(x, text, enabled)
+        local tab = Instance.new("TextButton")
+        tab.Size = UDim2.new(0.5, -14, 0, 24)
+        tab.Position = UDim2.new(x, x == 0 and 10 or 4, 0, 32)
+        tab.BorderSizePixel = 0
+        tab.TextColor3 = Color3.fromRGB(255, 255, 255)
+        tab.Font = Enum.Font.SourceSansBold
+        tab.TextSize = 12
+        tab.Text = text
+        tab.Parent = listFrame
+        Instance.new("UICorner", tab).CornerRadius = UDim.new(0, 5)
+        return tab
+    end
+    local priorityTab = modeTab(0, "PRIORITY")
+    local normalTab = modeTab(0.5, "NORMAL")
+    local function refreshTabs()
+        priorityTab.BackgroundColor3 = PRIO.enabled and Color3.fromRGB(40, 90, 150) or Color3.fromRGB(60, 60, 60)
+        normalTab.BackgroundColor3 = PRIO.enabled and Color3.fromRGB(60, 60, 60) or Color3.fromRGB(40, 90, 150)
+    end
+    refreshTabs()
+    table.insert(connections, priorityTab.Activated:Connect(function()
+        PRIO.enabled = true
+        refreshTabs()
+    end))
+    table.insert(connections, normalTab.Activated:Connect(function()
+        PRIO.enabled = false
+        PRIO.current = nil
+        refreshTabs()
+    end))
+end
 listScroll.BackgroundTransparency = 1
 listScroll.BorderSizePixel = 0
 listScroll.ScrollBarThickness = 4
@@ -1609,7 +1711,7 @@ listScroll.Parent = listFrame
 
 local listLayout = Instance.new("UIListLayout")
 listLayout.Padding = UDim.new(0, 4)
-listLayout.SortOrder = Enum.SortOrder.Name
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder -- urut sesuai prioritas
 listLayout.Parent = listScroll
 
 local mobRows = {} -- [jenis] = { row, nameLabel, modeButton }
@@ -1628,7 +1730,8 @@ local function getMobRow(mobType)
         return mobRows[mobType]
     end
     local row = Instance.new("Frame")
-    row.Name = mobType -- urut abjad
+    row.Name = mobType
+    row.LayoutOrder = PRIO.indexOf(mobType) -- urut sesuai prioritas
     row.Size = UDim2.new(1, -6, 0, 26)
     row.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
     row.BorderSizePixel = 0
@@ -1636,8 +1739,31 @@ local function getMobRow(mobType)
     Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
 
     local nameLabel = Instance.new("TextLabel")
-    nameLabel.Size = UDim2.new(1, -90, 1, 0)
-    nameLabel.Position = UDim2.new(0, 8, 0, 0)
+    nameLabel.Size = UDim2.new(1, -136, 1, 0)
+    nameLabel.Position = UDim2.new(0, 48, 0, 0)
+
+    -- Panah prioritas: atas = lebih diutamakan
+    local function arrow(x, text, step)
+        local button = Instance.new("TextButton")
+        button.Size = UDim2.new(0, 18, 0, 20)
+        button.Position = UDim2.new(0, x, 0, 3)
+        button.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
+        button.BorderSizePixel = 0
+        button.TextColor3 = Color3.fromRGB(255, 255, 255)
+        button.Font = Enum.Font.SourceSansBold
+        button.TextSize = 12
+        button.Text = text
+        button.Parent = row
+        Instance.new("UICorner", button).CornerRadius = UDim.new(0, 4)
+        table.insert(connections, button.Activated:Connect(function()
+            PRIO.move(mobType, step)
+            for otherType, entry in pairs(mobRows) do
+                entry.row.LayoutOrder = PRIO.indexOf(otherType)
+            end
+        end))
+    end
+    arrow(4, "^", -1)
+    arrow(24, "v", 1)
     nameLabel.BackgroundTransparency = 1
     nameLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
     nameLabel.Font = Enum.Font.SourceSans
@@ -1717,7 +1843,7 @@ table.insert(connections, listClose.Activated:Connect(toggleMobList))
 local PLAYER_RADIUS = 200
 
 local playerFrame = Instance.new("Frame")
-playerFrame.Size = UDim2.new(0, 230, 0, 220)
+playerFrame.Size = UDim2.new(0, 230, 0, 250)
 playerFrame.Position = UDim2.new(0, 720, 0, 100)
 playerFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
 playerFrame.BorderSizePixel = 0
@@ -1750,8 +1876,65 @@ playerClose.Parent = playerFrame
 Instance.new("UICorner", playerClose).CornerRadius = UDim.new(0, 4)
 
 local playerScroll = Instance.new("ScrollingFrame")
-playerScroll.Size = UDim2.new(1, -16, 1, -40)
-playerScroll.Position = UDim2.new(0, 8, 0, 32)
+playerScroll.Size = UDim2.new(1, -16, 1, -72)
+playerScroll.Position = UDim2.new(0, 8, 0, 64)
+
+-- Tambah whitelist lewat username (pemain tidak harus ada di server)
+do
+local wlBox = Instance.new("TextBox")
+wlBox.Size = UDim2.new(1, -52, 0, 24)
+wlBox.Position = UDim2.new(0, 10, 0, 34)
+wlBox.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+wlBox.BorderSizePixel = 0
+wlBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+wlBox.PlaceholderText = "username untuk whitelist"
+wlBox.Text = ""
+wlBox.ClearTextOnFocus = false
+wlBox.Font = Enum.Font.SourceSans
+wlBox.TextSize = 13
+wlBox.Parent = playerFrame
+Instance.new("UICorner", wlBox).CornerRadius = UDim.new(0, 5)
+local wlAdd = Instance.new("TextButton")
+wlAdd.Size = UDim2.new(0, 32, 0, 24)
+wlAdd.Position = UDim2.new(1, -40, 0, 34)
+wlAdd.BackgroundColor3 = Color3.fromRGB(20, 120, 60)
+wlAdd.BorderSizePixel = 0
+wlAdd.TextColor3 = Color3.fromRGB(255, 255, 255)
+wlAdd.Font = Enum.Font.SourceSansBold
+wlAdd.TextSize = 16
+wlAdd.Text = "+"
+wlAdd.Parent = playerFrame
+Instance.new("UICorner", wlAdd).CornerRadius = UDim.new(0, 5)
+table.insert(connections, wlAdd.Activated:Connect(function()
+    local name = wlBox.Text:match("^%s*(.-)%s*$")
+    if name == "" then
+        return
+    end
+    task.spawn(function()
+        -- Cari UserId: dari server dulu, kalau tidak ada tanya Roblox
+        local target = Players:FindFirstChild(name)
+        local ok, userId = true, target and target.UserId
+        if not userId then
+            ok, userId = pcall(function()
+                return Players:GetUserIdFromNameAsync(name)
+            end)
+        end
+        if ok and userId then
+            WL.set[tostring(userId)] = name
+            pcall(function()
+                if writefile then
+                    writefile(WL.file, game:GetService("HttpService"):JSONEncode(WL.set))
+                end
+            end)
+            wlBox.Text = ""
+            wlBox.PlaceholderText = name .. " masuk whitelist"
+        else
+            wlBox.Text = ""
+            wlBox.PlaceholderText = "Username tidak ditemukan"
+        end
+    end)
+end))
+end
 playerScroll.BackgroundTransparency = 1
 playerScroll.BorderSizePixel = 0
 playerScroll.ScrollBarThickness = 4
