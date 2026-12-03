@@ -1,8 +1,8 @@
 -- AUTO HUNT (gabungan HOUND + WARRIOR) - pilih lewat tombol CLASS di panel
 --   HOUND  : datangi mob satu per satu (patokan > depan > kanan > kiri > balik ke tengah),
---            spam E + skill 2 (2 > tahan E > 1) tiap 45 dtk
+--            skill 3 + spam E, skill 2 (2 > tahan E > 3) tiap 45 dtk
 --   WARRIOR: langsung jalan ke TENGAH gerombolan (1 mob = berdiri dekat mob itu),
---            spam E (+ klik kiri kalau WARRIOR.CLICK_ENABLED), tanpa skill 2
+--            skill 1 + spam E, skill 2 (2 > tahan E > 1) tiap 45 dtk
 -- Alur: cari hound terdekat > kunci (lock) hound itu > jalan ke sana (W, tanpa Shift)
 --       (mode 4 arah: dari hound patokan dicari 1 hound di depan/kanan/kiri/belakang dalam
 --        30 stud. Rute: patokan > depan > kanan > kiri > balik ke posisi awal patokan
@@ -39,6 +39,7 @@ local ATTACK_KEY = Enum.KeyCode.E
 -- Klik kiri (serangan dasar warrior) saat menyerang
 -- (pengaturan warrior disimpan dalam 1 tabel supaya jumlah variabel local tidak lewat batas)
 local WARRIOR = {
+    DAMAGE_KEY = Enum.KeyCode.One,   -- WARRIOR: skill damage = 1 (spam E)
     CLICK_ENABLED = false,      -- klik kiri dimatikan (cukup spam E)
     CLICK_GAP = 0.25,           -- jeda antar klik kiri (detik)
 -- Posisi di TENGAH gerombolan: kalau mob grup yang hidup >= 2, karakter berdiri di titik
@@ -52,10 +53,10 @@ local WARRIOR = {
 }
 -- Buff: tiap BUFF_INTERVAL detik saat menyerang -> 2 (pilih skill shield/buff)
 --       > TAHAN E selama BUFF_HOLD_TIME detik > 1 (pilih skill damage lagi) > lanjut spam E
-local BUFF_ENABLED = true -- skill 2 (hanya dipakai di CLASS: HOUND)
+local BUFF_ENABLED = true -- skill 2 tiap 45 dtk (HOUND & WARRIOR)
 local BUFF_INTERVAL = 45
 local BUFF_KEY = Enum.KeyCode.Two
-local DAMAGE_KEY = Enum.KeyCode.One
+local DAMAGE_KEY = Enum.KeyCode.Three          -- HOUND  : skill damage = 3 (spam E)
 local BUFF_HOLD_TIME = 4         -- lama E ditahan saat pakai skill 2 (detik)
 local SWITCH_GAP = 0.25         -- jeda antar tombol saat ganti skill
 local ATTACK_RANGE = 4          -- di bawah jarak ini berhenti jalan & spam E (stud)
@@ -101,7 +102,7 @@ local WATCH_DROPS = {
     { keyword = "Stocking",   color = Color3.fromRGB(255, 70, 70) },   -- merah: Christmas Stocking
 }
 local DROP_MARK_RADIUS = 100    -- tandai drop sejauh ini dari karakter (stud)
-local DROP_WAIT_RADIUS = 30     -- setelah mob mati, ambil drop yang sedekat ini dari karakter (sekitar saja)
+local DROP_WAIT_RADIUS = 50     -- setelah mob mati, ambil drop yang sedekat ini dari karakter (sekitar saja)
 -- Mode ambil drop (tombol di panel):
 --   "main" = hanya drop utama (RustyGear / ScrapMetal / Book)
 --   "all"  = semua drop di sekitar
@@ -410,6 +411,7 @@ local function clickLeft()
     end)
 end
 local nextClick = 0
+local selectedDamageWarrior = nil -- skill damage yang terakhir dipilih: true = warrior (1), false = hound (3)
 
 local wHeld = false
 local function holdW(down)
@@ -1450,7 +1452,7 @@ local function huntOnce()
                     turnIfNeeded(root, nearestPosition)
                 end
             end
-            if BUFF_ENABLED and not warriorMode and os.clock() >= nextBuff then
+            if BUFF_ENABLED and os.clock() >= nextBuff then
                 -- Buff: 2 > TAHAN E 6 detik > 1, lalu lanjut spam E dengan skill damage
                 setStatus(string.format("Pakai skill 2 (tahan E %d dtk)", BUFF_HOLD_TIME))
                 pressKey(BUFF_KEY)
@@ -1460,11 +1462,19 @@ local function huntOnce()
                 VirtualInputManager:SendKeyEvent(false, ATTACK_KEY, false, game) -- E dilepas (selalu)
                 if not held then break end
                 if not waitFor(SWITCH_GAP) then break end
-                pressKey(DAMAGE_KEY)
+                -- Balik ke skill damage: HOUND = 3, WARRIOR = 1
+                pressKey(warriorMode and WARRIOR.DAMAGE_KEY or DAMAGE_KEY)
+                selectedDamageWarrior = warriorMode
                 if not waitFor(SWITCH_GAP) then break end
                 nextBuff = os.clock() + BUFF_INTERVAL
                 nextAttack = os.clock()
             else
+                -- CLASS diganti sejak skill damage terakhir dipilih: pilih ulang (1 / 3)
+                if selectedDamageWarrior ~= nil and selectedDamageWarrior ~= warriorMode then
+                    pressKey(warriorMode and WARRIOR.DAMAGE_KEY or DAMAGE_KEY)
+                    selectedDamageWarrior = warriorMode
+                    if not waitFor(SWITCH_GAP) then break end
+                end
                 if os.clock() >= nextAttack then
                     pressKey(ATTACK_KEY)
                     nextAttack = os.clock() + attackGap
