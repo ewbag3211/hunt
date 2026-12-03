@@ -1312,6 +1312,108 @@ end
 -- SATU GRUP: cari hound 1 > catat hound 2-4 > datangi 1,2,3,4 > spam E
 --            > sampai semua hilang > tunggu drop
 -- ==========================================================
+-- ==========================================================
+-- QUEUE TARGET (mode SINGLE): antrean 4 mob berikutnya, jadi tidak perlu scan ulang
+-- ==========================================================
+--   - Antrean diisi berurutan: tiap mob berikutnya = mob terbaik (prioritas MOB LIST,
+--     lalu terdekat) dari posisi mob SEBELUMNYA di antrean -> rute jalan berurutan.
+--   - Diisi ulang otomatis setiap kali mob diambil dari antrean / mob di antrean mati.
+--   - TOP PRIORITY: kalau muncul mob jenis yang lebih atas (MOB LIST, mode PRIORITY)
+--     daripada mob depan antrean, mob itu langsung jadi target berikutnya.
+local QUEUE = { list = {}, size = 4 }
+
+-- Mob boleh masuk antrean? (Incar, hidup, tidak di-skip, tidak dekat Hindari / pemain)
+function QUEUE.valid(container, avoidPositions)
+    local mobType = container.Parent and getMobType(container)
+    local skipUntil = skippedHounds[container]
+    if not mobType or mobModes[mobType] ~= "target" or (skipUntil and os.clock() < skipUntil)
+        or not isLockedAlive(container) then
+        return false
+    end
+    local position = getMobPosition(container)
+    return position ~= nil and not isNearAvoided(position, avoidPositions), position
+end
+
+-- Peringkat prioritas (makin kecil makin utama). Mode NORMAL = semua sama.
+function QUEUE.rank(container)
+    return PRIO.enabled and PRIO.indexOf(getMobType(container)) or 1
+end
+
+-- Mob terbaik dari titik ini (prioritas dulu, lalu terdekat), selain yang ada di "exclude"
+function QUEUE.best(fromPosition, exclude, avoidPositions)
+    local folder = getMobFolder()
+    local best, bestRank, bestDistance, bestPosition = nil, math.huge, math.huge, nil
+    for _, container in ipairs(folder and folder:GetChildren() or {}) do
+        if not exclude[container] then
+            local ok, position = QUEUE.valid(container, avoidPositions)
+            if ok then
+                local rank = QUEUE.rank(container)
+                local distance = (position - fromPosition).Magnitude
+                if rank < bestRank or (rank == bestRank and distance < bestDistance) then
+                    best, bestRank, bestDistance, bestPosition = container, rank, distance, position
+                end
+            end
+        end
+    end
+    return best, bestPosition, bestRank
+end
+
+-- Buang yang tidak valid, sisipkan TOP PRIORITY di depan, isi sampai QUEUE.size
+function QUEUE.refill(fromPosition)
+    local avoidPositions = getAvoidPositions()
+    local kept, inQueue = {}, {}
+    for _, container in ipairs(QUEUE.list) do
+        if QUEUE.valid(container, avoidPositions) then
+            table.insert(kept, container)
+            inQueue[container] = true
+        end
+    end
+    QUEUE.list = kept
+
+    -- Top priority: mob dengan prioritas lebih tinggi dari depan antrean -> paling depan
+    local top, _, topRank = QUEUE.best(fromPosition, inQueue, avoidPositions)
+    local front = QUEUE.list[1]
+    if top and (not front or topRank < QUEUE.rank(front)) then
+        table.insert(QUEUE.list, 1, top)
+        inQueue[top] = true
+    end
+
+    -- Isi sisa antrean berantai dari posisi mob terakhir di antrean
+    while #QUEUE.list < QUEUE.size do
+        local last = QUEUE.list[#QUEUE.list]
+        local from = (last and getMobPosition(last)) or fromPosition
+        local nextMob = QUEUE.best(from, inQueue, avoidPositions)
+        if not nextMob then
+            break
+        end
+        table.insert(QUEUE.list, nextMob)
+        inQueue[nextMob] = true
+    end
+    while #QUEUE.list > QUEUE.size do
+        table.remove(QUEUE.list)
+    end
+end
+
+-- Ambil target berikutnya dari depan antrean (lalu antrean diisi lagi)
+function QUEUE.take(fromPosition)
+    QUEUE.refill(fromPosition)
+    local target = table.remove(QUEUE.list, 1)
+    if not target then
+        return nil, "Tidak ada mob incar (cek MOB LIST), cari ulang..."
+    end
+    QUEUE.refill(getMobPosition(target) or fromPosition) -- mob sudah ditarget: tambah antrean
+    return target, (getMobPosition(target) - fromPosition).Magnitude
+end
+
+-- Teks antrean, contoh: "Antrean: PatchHound#12 > CogCrab#7 > PatchHound#31"
+function QUEUE.text()
+    local names = {}
+    for _, container in ipairs(QUEUE.list) do
+        table.insert(names, (getMobType(container) or "?") .. "#" .. houndId(container))
+    end
+    return #names > 0 and ("Antrean: " .. table.concat(names, " > ")) or "Antrean kosong"
+end
+
 local function huntOnce()
     local _, rootPart = getCharacter()
     if not rootPart then
@@ -1365,7 +1467,11 @@ local function huntOnce()
 
     local lead, distance
     if singleTarget then
-        lead, distance = findNearestHound(rootPart.Position)
+        -- SINGLE: ambil dari antrean (top priority sudah disisipkan di depan)
+        lead, distance = QUEUE.take(rootPart.Position)
+        if lead then
+            print("[Auto Hunt] target " .. (getMobType(lead) or "?") .. "#" .. houndId(lead) .. " | " .. QUEUE.text())
+        end
     else
         lead, distance = findBestLead(rootPart.Position)
     end
