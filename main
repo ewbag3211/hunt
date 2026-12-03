@@ -54,7 +54,7 @@ local WARRIOR = {
 -- Buff: tiap BUFF_INTERVAL detik saat menyerang -> 2 (pilih skill shield/buff)
 --       > TAHAN E selama BUFF_HOLD_TIME detik > 1 (pilih skill damage lagi) > lanjut spam E
 local BUFF_ENABLED = true -- skill 2 tiap 45 dtk (HOUND & WARRIOR)
-local BUFF_INTERVAL = 75
+local BUFF_INTERVAL = 75 -- (bisa diubah di panel: "Interval skill 2")
 local BUFF_KEY = Enum.KeyCode.Two
 local DAMAGE_KEY = Enum.KeyCode.Three          -- HOUND  : skill damage = 3 (spam E)
 local BUFF_HOLD_TIME = 4         -- lama E ditahan saat pakai skill 2 (detik)
@@ -79,18 +79,20 @@ local AVOID_RADIUS = 40
 -- jalan, tekan E sambil terus jalan (lewat + hit). Jeda E sama dengan kolom "Jeda E".
 local OPTIONAL_RADIUS = 30
 
--- PAUSE otomatis: kalau ada pemain lain dalam PAUSE_PLAYER_RADIUS stud, script berhenti
+-- PAUSE otomatis: kalau ada pemain lain dalam PLAYER_CFG.PAUSE_PLAYER_RADIUS stud, script berhenti
 -- sementara (lepas W, tidak menyerang), lalu lanjut sendiri saat pemain sudah menjauh.
-local PAUSE_ON_PLAYER = true
-local PAUSE_PLAYER_RADIUS = 200
-local FLEE_TIME = 15            -- ada pemain dekat: jalan menjauh dulu maksimal sekian detik, lalu diam
-local FLEE_DISTANCE = 40        -- arah menjauh: titik sejauh ini dari karakter, berlawanan dari pemain
+-- (pengaturan pemain disimpan dalam 1 tabel supaya jumlah variabel local tidak lewat batas)
+local PLAYER_CFG = {}
+PLAYER_CFG.PAUSE_ON_PLAYER = true
+PLAYER_CFG.PAUSE_PLAYER_RADIUS = 200
+PLAYER_CFG.FLEE_TIME = 15            -- ada pemain dekat: jalan menjauh dulu maksimal sekian detik, lalu diam
+PLAYER_CFG.FLEE_DISTANCE = 40        -- arah menjauh: titik sejauh ini dari karakter, berlawanan dari pemain
 -- Mob yang dekat pemain lain (dalam radius ini) tidak dijadikan target,
 -- dan target yang tiba-tiba didekati pemain lain langsung ditinggal
-local MOB_NEAR_PLAYER_RADIUS = 200
--- Pemain dalam PAUSE_PLAYER_RADIUS TIDAK langsung bikin pause. Script tetap jalan,
--- kecuali pemain itu terus berada dekat kita selama APPROACH_TIME detik = PAUSE.
-local APPROACH_TIME = 20
+PLAYER_CFG.MOB_NEAR_PLAYER_RADIUS = 200
+-- Pemain dalam PLAYER_CFG.PAUSE_PLAYER_RADIUS TIDAK langsung bikin pause. Script tetap jalan,
+-- kecuali pemain itu terus berada dekat kita selama PLAYER_CFG.APPROACH_TIME detik = PAUSE.
+PLAYER_CFG.APPROACH_TIME = 20
 local SKIP_TIME = 60            -- hound yang kelamaan (misal nyangkut batu) dilewati selama ini (detik)
 local HOLD_TIME = 0.05
 
@@ -127,6 +129,30 @@ end
 local isActive = false
 local isAlive = true
 local connections = {}
+
+-- WHITELIST PEMAIN: pemain di sini DIABAIKAN (tidak bikin pause, mob di dekatnya tetap
+-- boleh diserang). Diatur dari window Player Detector (klik nama), disimpan ke file.
+local WL = { file = "auto_hunt_whitelist.json", set = {} } -- set[UserId] = nama
+pcall(function()
+    if isfile and readfile and isfile(WL.file) then
+        local data = game:GetService("HttpService"):JSONDecode(readfile(WL.file))
+        for id, name in pairs(data) do
+            WL.set[tostring(id)] = name
+        end
+    end
+end)
+function WL.has(plr)
+    return WL.set[tostring(plr.UserId)] ~= nil
+end
+function WL.toggle(plr)
+    local id = tostring(plr.UserId)
+    WL.set[id] = not WL.set[id] and plr.Name or nil
+    pcall(function()
+        if writefile then
+            writefile(WL.file, game:GetService("HttpService"):JSONEncode(WL.set))
+        end
+    end)
+end
 local kills = 0
 local nextBuff = 0 -- 0 = buff langsung dipakai di serangan pertama
 local attackGap, huntTimeout, dropWaitMax = 1, 10, 10
@@ -140,7 +166,7 @@ gui.ResetOnSpawn = false
 gui.Parent = CoreGui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 200, 0, 498)
+frame.Size = UDim2.new(0, 200, 0, 562)
 frame.Position = UDim2.new(0, 250, 0, 100)
 frame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
 frame.BorderSizePixel = 0
@@ -201,10 +227,15 @@ local inputGap = createField(36, "Jeda E (dtk)", "1")
 local inputTimeout = createField(68, "Batas per hound (dtk)", "10")
 local inputDropWait = createField(100, "Batas ambil drop (dtk)", "10")
 local inputGroupRadius = createField(132, "Radius gather (stud)", tostring(GROUP_RADIUS))
+-- Kolom skill 2 (disimpan dalam 1 tabel supaya jumlah variabel local tidak lewat batas)
+local SKILL_BOX = {
+    hold = createField(164, "Tahan skill 2 (dtk)", tostring(BUFF_HOLD_TIME)),
+    interval = createField(196, "Interval skill 2 (dtk)", tostring(BUFF_INTERVAL)),
+}
 
 local toggleButton = Instance.new("TextButton")
 toggleButton.Size = UDim2.new(0, 160, 0, 30)
-toggleButton.Position = UDim2.new(0, 20, 0, 168)
+toggleButton.Position = UDim2.new(0, 20, 0, 232)
 toggleButton.BackgroundColor3 = Color3.fromRGB(20, 120, 60)
 toggleButton.BorderSizePixel = 0
 toggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -216,7 +247,7 @@ Instance.new("UICorner", toggleButton).CornerRadius = UDim.new(0, 6)
 
 local mobListButton = Instance.new("TextButton")
 mobListButton.Size = UDim2.new(0, 160, 0, 26)
-mobListButton.Position = UDim2.new(0, 20, 0, 204)
+mobListButton.Position = UDim2.new(0, 20, 0, 268)
 mobListButton.BackgroundColor3 = Color3.fromRGB(60, 60, 90)
 mobListButton.BorderSizePixel = 0
 mobListButton.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -228,7 +259,7 @@ Instance.new("UICorner", mobListButton).CornerRadius = UDim.new(0, 6)
 
 local collectButton = Instance.new("TextButton")
 collectButton.Size = UDim2.new(0, 160, 0, 26)
-collectButton.Position = UDim2.new(0, 20, 0, 238)
+collectButton.Position = UDim2.new(0, 20, 0, 302)
 collectButton.BorderSizePixel = 0
 collectButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 collectButton.Font = Enum.Font.SourceSansBold
@@ -249,7 +280,7 @@ refreshCollectButton()
 
 local playerButton = Instance.new("TextButton")
 playerButton.Size = UDim2.new(0, 160, 0, 26)
-playerButton.Position = UDim2.new(0, 20, 0, 272)
+playerButton.Position = UDim2.new(0, 20, 0, 336)
 playerButton.BackgroundColor3 = Color3.fromRGB(60, 90, 60)
 playerButton.BorderSizePixel = 0
 playerButton.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -261,7 +292,7 @@ Instance.new("UICorner", playerButton).CornerRadius = UDim.new(0, 6)
 
 local mobCountButton = Instance.new("TextButton")
 mobCountButton.Size = UDim2.new(0, 160, 0, 26)
-mobCountButton.Position = UDim2.new(0, 20, 0, 306)
+mobCountButton.Position = UDim2.new(0, 20, 0, 370)
 mobCountButton.BackgroundColor3 = Color3.fromRGB(90, 70, 120)
 mobCountButton.BorderSizePixel = 0
 mobCountButton.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -276,7 +307,7 @@ local singleTarget = false
 do
 local modeButton = Instance.new("TextButton")
 modeButton.Size = UDim2.new(0, 160, 0, 26)
-modeButton.Position = UDim2.new(0, 20, 0, 340)
+modeButton.Position = UDim2.new(0, 20, 0, 404)
 modeButton.BorderSizePixel = 0
 modeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 modeButton.Font = Enum.Font.SourceSansBold
@@ -300,7 +331,7 @@ local avoidPlayerMobs = true
 do
 local avoidPlayerButton = Instance.new("TextButton")
 avoidPlayerButton.Size = UDim2.new(0, 160, 0, 26)
-avoidPlayerButton.Position = UDim2.new(0, 20, 0, 374)
+avoidPlayerButton.Position = UDim2.new(0, 20, 0, 438)
 avoidPlayerButton.BorderSizePixel = 0
 avoidPlayerButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 avoidPlayerButton.Font = Enum.Font.SourceSansBold
@@ -323,7 +354,7 @@ local warriorMode = false
 do
 local classButton = Instance.new("TextButton")
 classButton.Size = UDim2.new(0, 160, 0, 26)
-classButton.Position = UDim2.new(0, 20, 0, 408)
+classButton.Position = UDim2.new(0, 20, 0, 472)
 classButton.BorderSizePixel = 0
 classButton.TextColor3 = Color3.fromRGB(255, 255, 255)
 classButton.Font = Enum.Font.SourceSansBold
@@ -341,7 +372,7 @@ classButton.Activated:Connect(function()
 end)
 end
 
-local statusLabel = createLabel(442, 48, "Siap | 0 = start/stop", false)
+local statusLabel = createLabel(506, 48, "Siap | 0 = start/stop", false)
 statusLabel.TextYAlignment = Enum.TextYAlignment.Top
 
 local function setStatus(text)
@@ -556,7 +587,7 @@ local function getAvoidPositions()
     -- Posisi pemain lain (mob dekat mereka = milik / incaran orang lain)
     positions.players = {}
     for _, other in ipairs(Players:GetPlayers()) do
-        local character = other ~= player and other.Character
+        local character = other ~= player and not WL.has(other) and other.Character
         local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
         if otherRoot then
             table.insert(positions.players, otherRoot.Position)
@@ -572,7 +603,7 @@ local function isNearAvoided(position, avoidPositions)
         end
     end
     for _, playerPosition in ipairs(avoidPlayerMobs and avoidPositions.players or {}) do
-        if (playerPosition - position).Magnitude <= MOB_NEAR_PLAYER_RADIUS then
+        if (playerPosition - position).Magnitude <= PLAYER_CFG.MOB_NEAR_PLAYER_RADIUS then
             return true -- mob ini dekat pemain lain: jangan diambil
         end
     end
@@ -1059,7 +1090,7 @@ local function nearestOtherPlayer(radius)
     end
     local best, bestDistance = nil, radius
     for _, other in ipairs(Players:GetPlayers()) do
-        local character = other ~= player and other.Character
+        local character = other ~= player and not WL.has(other) and other.Character
         local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
         if otherRoot then
             local distance = (otherRoot.Position - myRoot.Position).Magnitude
@@ -1076,7 +1107,7 @@ end
 -- [pemain] = sejak kapan dia terus berada dalam radius dekat kita
 local playerNearSince = {}
 
--- Pemain yang sudah >= APPROACH_TIME detik terus dekat kita (atau nil).
+-- Pemain yang sudah >= PLAYER_CFG.APPROACH_TIME detik terus dekat kita (atau nil).
 -- Pemain yang keluar radius direset hitungannya.
 local function playerStayingNear()
     local _, myRoot = getCharacter()
@@ -1087,9 +1118,9 @@ local function playerStayingNear()
     local stillNear = {}
     local longest, longestTime = nil, 0
     for _, other in ipairs(Players:GetPlayers()) do
-        local character = other ~= player and other.Character
+        local character = other ~= player and not WL.has(other) and other.Character
         local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
-        if otherRoot and (otherRoot.Position - myRoot.Position).Magnitude <= PAUSE_PLAYER_RADIUS then
+        if otherRoot and (otherRoot.Position - myRoot.Position).Magnitude <= PLAYER_CFG.PAUSE_PLAYER_RADIUS then
             stillNear[other] = true
             playerNearSince[other] = playerNearSince[other] or now
             local duration = now - playerNearSince[other]
@@ -1103,14 +1134,14 @@ local function playerStayingNear()
             playerNearSince[other] = nil -- keluar radius: hitungan diulang
         end
     end
-    if longest and longestTime >= APPROACH_TIME then
+    if longest and longestTime >= PLAYER_CFG.APPROACH_TIME then
         return longest
     end
     return nil, longest, longestTime
 end
 
 local function pauseIfPlayerNear()
-    if not PAUSE_ON_PLAYER or not isActive then
+    if not PLAYER_CFG.PAUSE_ON_PLAYER or not isActive then
         return 0
     end
     -- Ada pemain dekat tapi belum 20 detik: TETAP JALAN (tidak pause)
@@ -1125,31 +1156,31 @@ local function pauseIfPlayerNear()
     local walker = newWalker()
     local fleeTarget, nextAim = nil, 0
     while isActive and isAlive do
-        local near, distance = nearestOtherPlayer(PAUSE_PLAYER_RADIUS)
+        local near, distance = nearestOtherPlayer(PLAYER_CFG.PAUSE_PLAYER_RADIUS)
         if not near then
             break
         end
         local _, root = getCharacter()
         local nearRoot = near.Character and near.Character:FindFirstChild("HumanoidRootPart")
-        local fleeing = os.clock() - pausedAt < FLEE_TIME
+        local fleeing = os.clock() - pausedAt < PLAYER_CFG.FLEE_TIME
 
         if fleeing and root and nearRoot then
             -- 1. Jauhi dulu: jalan berlawanan arah dari pemain (tidak menyerang)
             if not fleeTarget or os.clock() >= nextAim then
                 local away = (root.Position - nearRoot.Position) * Vector3.new(1, 0, 1)
                 away = away.Magnitude > 0.5 and away.Unit or Vector3.new(0, 0, 1)
-                fleeTarget = root.Position + away * FLEE_DISTANCE
+                fleeTarget = root.Position + away * PLAYER_CFG.FLEE_DISTANCE
                 nextAim = os.clock() + 1
             end
             walkStep(walker, root, "flee", fleeTarget)
             setStatus(string.format("PAUSE: menjauhi %s (%.0f stud) | %.0f dtk",
-                near.DisplayName, distance, FLEE_TIME - (os.clock() - pausedAt)))
+                near.DisplayName, distance, PLAYER_CFG.FLEE_TIME - (os.clock() - pausedAt)))
             task.wait()
         else
             -- 2. Sudah 15 detik tetap dekat: diam & tunggu sampai keluar radius
             holdW(false)
             setStatus(string.format("PAUSE: %s masih dekat (%.0f stud), tunggu keluar radius %d",
-                near.DisplayName, distance, PAUSE_PLAYER_RADIUS))
+                near.DisplayName, distance, PLAYER_CFG.PAUSE_PLAYER_RADIUS))
             task.wait(0.5)
         end
     end
@@ -1317,7 +1348,7 @@ local function huntOnce()
                 local position = isLockedAlive(hound) and getMobPosition(hound)
                 if position then
                     for _, playerPosition in ipairs(avoid.players) do
-                        if (playerPosition - position).Magnitude <= MOB_NEAR_PLAYER_RADIUS then
+                        if (playerPosition - position).Magnitude <= PLAYER_CFG.MOB_NEAR_PLAYER_RADIUS then
                             timedOut = true -- yang masih hidup dilewati (masuk daftar skip)
                             setStatus("Target didekati pemain lain, cari target lain")
                             return true
@@ -1454,7 +1485,7 @@ local function huntOnce()
             end
             if BUFF_ENABLED and os.clock() >= nextBuff then
                 -- Buff: 2 > TAHAN E 6 detik > 1, lalu lanjut spam E dengan skill damage
-                setStatus(string.format("Pakai skill 2 (tahan E %d dtk)", BUFF_HOLD_TIME))
+                setStatus(string.format("Pakai skill 2 (tahan E %s dtk)", tostring(BUFF_HOLD_TIME)))
                 pressKey(BUFF_KEY)
                 if not waitFor(SWITCH_GAP) then break end
                 VirtualInputManager:SendKeyEvent(true, ATTACK_KEY, false, game) -- E ditekan
@@ -1661,8 +1692,17 @@ task.spawn(function()
     end
 end)
 
+-- Window yang dibuka selalu muncul di TENGAH layar (tidak keluar layar walau banyak window)
+local function centerWindow(window)
+    window.AnchorPoint = Vector2.new(0.5, 0.5)
+    window.Position = UDim2.new(0.5, 0, 0.5, 0)
+end
+
 local function toggleMobList()
     listFrame.Visible = not listFrame.Visible
+    if listFrame.Visible then
+        centerWindow(listFrame)
+    end
 end
 table.insert(connections, mobListButton.Activated:Connect(toggleMobList))
 table.insert(connections, collectButton.Activated:Connect(function()
@@ -1725,11 +1765,13 @@ playerLayout.SortOrder = Enum.SortOrder.LayoutOrder
 playerLayout.Parent = playerScroll
 
 local playerRows = {}
+local playerRowTargets = {} -- [baris] = pemain yang sedang ditampilkan di baris itu
 local function getPlayerRow(index)
     if playerRows[index] then
         return playerRows[index]
     end
-    local label = Instance.new("TextLabel")
+    local label = Instance.new("TextButton") -- klik = whitelist / batal whitelist
+    label.AutoButtonColor = true
     label.Size = UDim2.new(1, -6, 0, 22)
     label.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
     label.BorderSizePixel = 0
@@ -1743,6 +1785,12 @@ local function getPlayerRow(index)
     Instance.new("UICorner", label).CornerRadius = UDim.new(0, 4)
     Instance.new("UIPadding", label).PaddingLeft = UDim.new(0, 8)
     playerRows[index] = label
+    table.insert(connections, label.Activated:Connect(function()
+        local target = playerRowTargets[index]
+        if target and target.Parent then
+            WL.toggle(target)
+        end
+    end))
     return label
 end
 
@@ -1773,10 +1821,13 @@ task.spawn(function()
                     local row = getPlayerRow(i)
                     row.Visible = true
                     local p = entry.player
+                    playerRowTargets[i] = p
                     local name = p.DisplayName ~= p.Name and (p.DisplayName .. " (@" .. p.Name .. ")") or p.Name
-                    row.Text = string.format("%.0f stud  |  %s", entry.distance, name)
-                    -- Makin dekat makin merah
-                    row.TextColor3 = entry.distance <= 25 and Color3.fromRGB(255, 110, 110)
+                    local whitelisted = WL.has(p)
+                    row.Text = string.format("%s%.0f stud  |  %s", whitelisted and "[WL] " or "", entry.distance, name)
+                    -- Whitelist = biru. Lainnya: makin dekat makin merah
+                    row.TextColor3 = whitelisted and Color3.fromRGB(120, 190, 255)
+                        or entry.distance <= 25 and Color3.fromRGB(255, 110, 110)
                         or entry.distance <= 45 and Color3.fromRGB(255, 200, 100)
                         or Color3.fromRGB(230, 230, 230)
                 end
@@ -1784,6 +1835,7 @@ task.spawn(function()
                     playerRows[i].Visible = false
                 end
                 if #nearby == 0 then
+                    playerRowTargets[1] = nil
                     local row = getPlayerRow(1)
                     row.Visible = true
                     row.Text = "Tidak ada pemain dalam " .. PLAYER_RADIUS .. " stud"
@@ -1798,6 +1850,9 @@ end)
 
 local function togglePlayerDetector()
     playerFrame.Visible = not playerFrame.Visible
+    if playerFrame.Visible then
+        centerWindow(playerFrame)
+    end
 end
 table.insert(connections, playerButton.Activated:Connect(togglePlayerDetector))
 table.insert(connections, playerClose.Activated:Connect(togglePlayerDetector))
@@ -1996,6 +2051,7 @@ end)
 local function toggleMobCount()
     countFrame.Visible = not countFrame.Visible
     if countFrame.Visible then
+        centerWindow(countFrame)
         refreshCountRows()
     end
 end
@@ -2013,6 +2069,21 @@ local function loadSettings()
         return false
     end
     attackGap, huntTimeout, dropWaitMax = gap, timeout, dropWait
+    -- Skill 2: lama tahan E & interval
+    local hold, interval = tonumber(SKILL_BOX.hold.Text), tonumber(SKILL_BOX.interval.Text)
+    if hold and hold > 0 then
+        BUFF_HOLD_TIME = hold
+    else
+        SKILL_BOX.hold.Text = tostring(BUFF_HOLD_TIME)
+    end
+    if interval and interval >= 5 then
+        if interval ~= BUFF_INTERVAL then
+            nextBuff = math.min(nextBuff, os.clock() + interval) -- interval baru langsung berlaku
+        end
+        BUFF_INTERVAL = interval
+    else
+        SKILL_BOX.interval.Text = tostring(BUFF_INTERVAL)
+    end
     -- Radius gather: hound sedekat ini satu sama lain = satu gerombolan
     local groupRadius = tonumber(inputGroupRadius.Text)
     if groupRadius and groupRadius > 0 then
@@ -2074,7 +2145,7 @@ _G.StopAutoHuntLite = stopScript
 
 -- Edit kolom TIDAK menghentikan script lagi. Nilai baru dipakai saat selesai mengetik;
 -- kalau tidak valid, kolom dikembalikan ke nilai sebelumnya.
-for _, box in ipairs({ inputGap, inputTimeout, inputDropWait, inputGroupRadius }) do
+for _, box in ipairs({ inputGap, inputTimeout, inputDropWait, inputGroupRadius, SKILL_BOX.hold, SKILL_BOX.interval }) do
     local before = box.Text
     table.insert(connections, box.Focused:Connect(function()
         before = box.Text
